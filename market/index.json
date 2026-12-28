@@ -1,0 +1,38 @@
+{
+  "format": 1,
+  "title": {
+    "zh": "公司内部插件",
+    "en": "Company plugins"
+  },
+  "plugins": [
+    {
+      "name": "@local/industrial-development-mode",
+      "title": {
+        "zh": "工业化开发模式",
+        "en": "Industrial development mode"
+      },
+      "description": {
+        "zh": "为 DeepSeek Harness 提供契约审批和代码写入门禁。",
+        "en": "Adds contract approval and write guards to DeepSeek Harness."
+      },
+      "author": "bdznproduct",
+      "repository": {
+        "url": "http://221.122.67.143:13000/bdznproduct/industrial-development-mode"
+      },
+      "versions": [
+        {
+          "version": "0.1.1",
+          "publishTimestamp": 1798444800,
+          "source": {
+            "type": "git",
+            "url": "http://221.122.67.143:13000/bdznproduct/industrial-development-mode.git",
+            "commit": "e6dc764691dc73038c99ac4509094c5379695c93"
+          },
+          "engines": {
+            "dsh": "^0.4.0-rc.1"
+          }
+        }
+      ]
+    }
+  ]
+}
