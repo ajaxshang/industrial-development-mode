@@ -101,8 +101,6 @@ window.__ModuleLoader__.load({
   border-radius: var(--dsw-radius-xl);
   background: var(--dsw-specific-input-major);
   box-shadow: var(--dsw-shadow-lv2);
-  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
-  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
 .dsh-idm-contract-strip {
@@ -124,36 +122,12 @@ window.__ModuleLoader__.load({
   background: currentColor;
 }
 
-.dsh-idm-contract-body {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  box-sizing: border-box;
-  max-height: var(--dsh-composer-text-max-height, 40vh);
-  overflow-y: auto;
-  padding: 12px 16px 0;
-}
-
-.dsh-idm-contract-body:focus-visible {
-  outline: none;
-  box-shadow: inset 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-}
-
 .dsh-idm-contract-title {
+  padding: 12px 16px 0;
   color: var(--dsw-alias-label-primary);
   font-size: 15px;
   font-weight: 500;
   line-height: 24px;
-}
-
-.dsh-idm-contract-detail {
-  margin: 0;
-  color: var(--dsw-alias-label-secondary);
-  font-family: inherit;
-  font-size: 13px;
-  line-height: 20px;
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 
 .dsh-idm-contract-actions {
@@ -316,12 +290,7 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dsh-idm-contract-dot', 'aria-hidden': true }),
             translate('contractPending')
           ),
-          h(
-            'div',
-            { className: 'dsh-idm-contract-body', tabIndex: 0 },
-            h('div', { className: 'dsh-idm-contract-title' }, title),
-            h('pre', { className: 'dsh-idm-contract-detail' }, item.detail ?? '')
-          ),
+          h('div', { className: 'dsh-idm-contract-title' }, title),
           h(
             'div',
             { className: 'dsh-idm-contract-actions' },

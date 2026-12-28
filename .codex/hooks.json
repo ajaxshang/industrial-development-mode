@@ -1,0 +1,13 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|apply_patch|Edit|Write|str_replace_editor)$",
+        "hooks": [{
+          "type": "command",
+          "command": "node \"adapters/codex/hooks/pre-tool-use.js\""
+        }]
+      }
+    ]
+  }
+}

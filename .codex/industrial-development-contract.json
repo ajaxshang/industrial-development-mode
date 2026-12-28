@@ -1,0 +1,24 @@
+{
+  "version": 3,
+  "mode": "enforced",
+  "harnessSessionMode": "advisory",
+  "approved": true,
+  "goal": "移除 DeepSeek Harness 强制模式确认卡里与上方会话重复的契约全文；保留版本提示、允许一次和拒绝。",
+  "allowedPaths": ["adapters/harness/index.js", "adapters/harness/client.js", "tests/harness/index.test.js", "docs/DETAIL.md", ".codex/industrial-development-contract.json", "memory/MEMORY.md", "memory/short-2026-12-28-精简确认卡.md"],
+  "forbiddenPaths": ["src/hello.js", "AGENTS.md", "adapters/codex/**", "packages/core/**", "package.json", "cordis.patch.yml", "locale/**", ".git/**", "node_modules/**", "tmp/**", "工作区外文件及其他未列入允许清单的路径"],
+  "acceptanceCriteria": [
+    "完整契约只在会话正文展示；强制模式确认卡仅保留指向上方正文的简短提示、当前版本、允许一次和拒绝，不重复显示目标、路径或验收条款。",
+    "Host 不再把完整契约传入确认卡；宿主通用回退仍可发起确认，只携带兼容接口需要的简短提示。",
+    "先展示再弹卡、版本绑定、批准与拒绝、写入门禁均保持不变；建议、关闭和独立仓库规则不作修改。",
+    "更新测试与说明，运行 Harness、共享核心及 Codex 测试和语法、差异检查；重载后的真实界面效果与自动化结果分开报告。"
+  ],
+  "assumptions": [
+    "本次代码只精简确认卡；对关闭模式仅报告已核对的会话事实，不删改仓库规则或测试文件。",
+    "DSH 原生审批接口要求提供 detail，因此通用卡只收到指向上方正文的一句提示而非契约全文。",
+    "不重启正在使用的实例，不改 Profile 或权限，不提交或推送 Git。"
+  ],
+  "risks": [
+    "若用户只看到确认卡而未看上方消息，需要先回看聊天正文；卡片提示保留版本以便核对。",
+    "已有待确认的旧卡不会被这次源码改动追溯更新；桌面实例重新加载后的新卡才应用新展示。"
+  ]
+}

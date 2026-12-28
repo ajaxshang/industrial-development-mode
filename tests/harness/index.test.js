@@ -10,7 +10,7 @@ import {
   isMutatingCall,
   matchesPattern,
   resolveCandidatePath
-} from '../index.js';
+} from '../../adapters/harness/index.js';
 
 const WORKSPACE = 'D:\\workspace\\PieNaviWithZMQ';
 
@@ -243,15 +243,30 @@ function mockPersistence(t, initial) {
 }
 
 function mount(storagePath, ask) {
-  let tool, guard, api;
+  let tool, guard, api, prompt;
   const handlers = new Map();
   const sessionEvents = [];
+  const injected = [];
+  const masks = new Map();
+  const liveAgents = new Map([[agent.id, agent], [otherAgent.id, otherAgent]]);
+  function attachScope(target) {
+    target.ctx = { tools: { restrict({ deny }) {
+      assert.equal(masks.has(target.id), false);
+      masks.set(target.id, new Set(deny));
+      return () => { masks.delete(target.id); };
+    } } };
+  }
+  for (const target of liveAgents.values()) attachScope(target);
   agent.session = {
+    id: agent.id,
     seq: 0,
     readEvents: async () => sessionEvents
   };
+  agent.inject = (message) => {
+    injected.push(message);
+  };
   const ctx = {
-    systemPrompt: { section: () => () => {} },
+    systemPrompt: { section: ({ text }) => { prompt = text; return () => { prompt = undefined; }; } },
     tools: {
       register: (value) => { tool = value; return () => {}; },
       guard: (fn) => { guard = fn; return () => {}; }
@@ -263,6 +278,7 @@ function mount(storagePath, ask) {
     }),
     get: (name) => {
       if (name === 'workingDirectory') return { get: () => WORKSPACE };
+      if (name === 'agents') return { get: (id) => liveAgents.get(id), list: () => [...liveAgents.values()] };
       // 默认权限预设是 approval: never，旧实现依赖的 approval.request 会直接拒绝。
       if (name === 'approval') return { request: async () => 'rejected' };
       if (name === 'userQuestions' && ask) return { ask };
@@ -272,21 +288,49 @@ function mount(storagePath, ask) {
   return {
     propose: (exec = {}, value = proposal) => tool.execute(value, { agent, callId: 'call-1', ...exec }),
     requestApproval: (exec = {}) => tool.execute({ action: 'request_approval' }, { agent, callId: 'call-2', ...exec }),
-    print(text) {
+    print(text, { type = 'text', interrupted = false, visible = true, turn = 1, reason, content, surfaceOp = 'append' } = {}) {
       sessionEvents.push({
         type: 'assistant/message',
         seq: sessionEvents.length,
-        data: { message: { role: 'assistant', content: [{ type: 'text', text }] } }
+        surfaceOp,
+        data: {
+          turn,
+          ...(interrupted ? { interrupted: true } : {}),
+          ...(reason ? { stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: reason } } }] } : {}),
+          message: { role: 'assistant', content: content ?? [{ type, text }] }
+        }
       });
+      agent.session.surface ??= { nodes: [] };
+      if (visible) agent.session.surface.nodes.push(sessionEvents.length - 1);
       agent.session.seq = sessionEvents.length;
     },
     status: (target = agent) => tool.execute({ action: 'status' }, { agent: target }),
     deny: (file_path = 'src/queue/A.java', target = agent) => guard({ agent: target, name: 'edit', arguments: { file_path } }),
+    prompt: (target = agent) => prompt?.({ session: { id: target.id }, agent: target }),
+    hasTool: (target = agent) => Boolean(tool && !masks.get(target.id)?.has(tool.name)),
+    startAgent(target) {
+      attachScope(target);
+      liveAgents.set(target.id, target);
+      handlers.get('agent/created')({ agent: target });
+    },
+    deferEvents() {
+      const read = Promise.withResolvers();
+      agent.session.readEvents = () => read.promise;
+      return () => {
+        agent.session.readEvents = async () => sessionEvents;
+        read.resolve(sessionEvents);
+      };
+    },
     chat: (messages) => handlers.get('agent/pre-step')({ agent, messages }, async () => ({ kind: 'continue' })),
-    disposeAgent: () => handlers.get('agent/disposed')({ agent }),
-    async setMode(mode) {
+    turnStopping: (signal = new AbortController().signal) => handlers.get('agent/turn-stopping')({ agent, turn: 1, signal }),
+    injected,
+    disposeAgent(target = agent) {
+      liveAgents.delete(target.id);
+      handlers.get('agent/disposed')({ agent: target });
+    },
+    async setMode(mode, target = agent) {
       let response;
-      await api((async function* () { yield JSON.stringify({ action: 'set', sessionId: agent.id, mode }); })(), {
+      await api((async function* () { yield JSON.stringify({ action: 'set', sessionId: target.id, mode }); })(), {
         writeHead: () => {}, end: (value) => { response = JSON.parse(value); }
       });
       return response.mode;
@@ -337,9 +381,13 @@ test('先输出完整契约再弹出确认；确认后开放本会话本版本�
   assert.equal(question.intent.reject, '拒绝');
   assert.deepEqual(question.options.map((option) => option.label), ['允许一次', '拒绝']);
   assert.equal(question.intent.subject.name, '工业化开发模式');
-  assert.ok(question.question.includes('上方已输出'));
-  for (const label of ['工业化开发契约', 'v1', 'enforced', '工作区', '测试原生审批', 'src/queue/**', 'build.gradle', '回归通过', '继续使用已有队列', '取消可能并发', '状态：等待用户确认']) {
-    assert.ok(question.detail.includes(label), label);
+  assert.equal(question.question, '是否批准上方已输出的工业化开发契约 v1？');
+  assert.equal(question.detail, '请以上方会话中的契约正文为准。');
+  assert.equal(question.intent.display.question.zh, question.question);
+  assert.equal(question.intent.display.question.en, 'Approve industrial development contract v1 shown above?');
+  assert.equal(question.intent.display.detail.zh, question.detail);
+  for (const field of Object.values(proposal.contract).flat()) {
+    assert.ok(!JSON.stringify(question).includes(field), field);
   }
   assert.equal((await plugin.status()).approval, 'waiting-for-user');
   assert.ok(plugin.deny()?.reason.includes('原生确认卡片'));
@@ -387,7 +435,7 @@ test('拒绝、取消、无交互服务、异常和意外结果一律不授权',
     assert.equal(result.status, 'proposed');
     assert.equal((await plugin.status()).approvedVersion, 0);
     assert.ok(plugin.deny());
-    await plugin.chat([{ id: 'replay', role: 'user', content: '批准工业化契约' }]);
+    await plugin.chat([{ id: 'replay', role: 'user', content: '继续' }]);
     assert.ok(plugin.deny());
     plugin.dispose();
   }
@@ -448,7 +496,7 @@ test('切换模式或会话释放会撤回旧卡，建议和关闭模式不发�
   assert.equal(advisoryRequest.approval, 'not-requested');
   assert.equal(plugin.deny(), undefined);
   assert.equal(await plugin.setMode('off'), 'off');
-  assert.equal((await plugin.propose()).approval, 'not-requested');
+  assert.equal((await plugin.propose()).status, 'disabled');
   assert.equal(questions.length, 1);
   assert.equal(await plugin.setMode('enforced'), 'enforced');
   assert.ok(plugin.deny());
@@ -487,4 +535,308 @@ test('持久化只恢复版本匹配的已批准契约，重启后保持会话�
   assert.equal((await third.status()).mode, 'advisory');
   assert.equal(await third.setMode('enforced'), 'enforced');
   assert.ok(third.deny());
+});
+
+test('建议模式仅针对实际代码任务给出契约指引，不将日常工作作为契约触发条件', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  assert.equal(await plugin.setMode('advisory'), 'advisory');
+  const prompt = plugin.prompt();
+  assert.match(prompt, /session: advisory/);
+  assert.match(prompt, /Only when the current task actually requires adding, editing, or removing project code, scripts, or automated tests/);
+  assert.match(prompt, /For chat, read-only analysis or review, routine documentation work, and Git operations that only stage, commit, or push existing changes without modifying project code, do not call industrial_contract or print a contract/);
+  assert.match(prompt, /For mixed tasks, give a contract before the first actual code change/);
+  assert.match(plugin.prompt(otherAgent), /session: enforced/);
+  assert.ok(plugin.hasTool());
+  assert.equal(plugin.deny(), undefined);
+  const draft = await plugin.propose();
+  plugin.print(draft.contractText);
+  await plugin.turnStopping();
+  assert.equal(questions.length, 0);
+  assert.equal(draft.approval, 'not-requested');
+});
+
+test('关闭会撤下会话提示和工具，拒绝旧请求的新提案，并撤回待决卡片', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const draft = await plugin.propose();
+  plugin.print(draft.contractText);
+  const pending = plugin.requestApproval();
+  await settle();
+  assert.equal(questions.length, 1);
+
+  assert.equal(await plugin.setMode('off'), 'off');
+  assert.equal(questions[0].signal.aborted, true);
+  assert.equal(plugin.prompt(), '');
+  assert.equal(plugin.hasTool(), false);
+  assert.equal(plugin.deny(), undefined);
+  assert.match(plugin.prompt(otherAgent), /session: enforced/);
+  assert.equal(plugin.hasTool(otherAgent), true);
+  assert.ok(plugin.deny(undefined, otherAgent));
+  assert.equal((await plugin.status()).status, 'disabled');
+  assert.equal((await plugin.propose()).status, 'disabled');
+  assert.equal((await plugin.requestApproval()).status, 'disabled');
+  questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
+  assert.equal((await pending).status, 'disabled');
+  await plugin.turnStopping();
+  assert.equal(questions.length, 1);
+
+  assert.equal(await plugin.setMode('enforced'), 'enforced');
+  assert.equal(plugin.hasTool(), true);
+  assert.match(plugin.prompt(), /session: enforced/);
+  const restored = await plugin.status();
+  assert.equal(restored.status, 'missing');
+  assert.equal(restored.approvedVersion, 0);
+  assert.ok(plugin.deny());
+  await plugin.turnStopping();
+  assert.equal(questions.length, 1);
+  const next = await plugin.propose();
+  assert.equal(next.version, draft.version + 1);
+  plugin.print(next.contractText);
+  const approval = plugin.requestApproval();
+  await settle();
+  questions[1].resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
+  assert.equal((await approval).approval, 'approved');
+  assert.equal(plugin.deny(), undefined);
+  await plugin.setMode('off');
+  await plugin.setMode('enforced');
+  assert.equal((await plugin.status()).approvedVersion, 0);
+  assert.ok(plugin.deny());
+});
+
+test('已关闭的模式随会话恢复而生效，关闭时正在读取契约不能再弹卡', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const storagePath = mockPersistence(t, { sessions: { s2: { mode: 'off' }, later: { mode: 'off' } } });
+  const plugin = mount(storagePath, ask);
+  const later = { id: 'later' };
+  assert.equal(plugin.hasTool(otherAgent), false); // 挂载前已处于运行状态的 Agent。
+  plugin.startAgent(later);
+  assert.equal(plugin.hasTool(later), false); // 挂载后恢复的 Agent。
+  assert.equal(plugin.prompt(later), '');
+  plugin.disposeAgent(later);
+  plugin.startAgent(later);
+  assert.equal(plugin.hasTool(later), false);
+
+  const draft = await plugin.propose();
+  plugin.print(draft.contractText);
+  const release = plugin.deferEvents();
+  const request = plugin.requestApproval();
+  const stopping = plugin.turnStopping();
+  await plugin.setMode('off');
+  release();
+  assert.equal((await request).status, 'disabled');
+  await stopping;
+  assert.equal(questions.length, 0);
+
+  plugin.dispose();
+  assert.equal(plugin.hasTool(otherAgent), true); // 卸载退订限制，避免遗留遮罩。
+  assert.equal(plugin.hasTool(later), true);
+});
+
+test('契约输出后回合结束会自动弹卡，批准后同一回合自动续跑', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const proposed = await plugin.propose();
+  await plugin.turnStopping();
+  assert.equal(questions.length, 0);
+
+  plugin.print(proposed.contractText);
+  const stopping = plugin.turnStopping();
+  await settle();
+  assert.equal(questions.length, 1);
+  assert.equal(questions[0].questions[0].id, 'industrial-contract');
+  assert.equal((await plugin.status()).approval, 'waiting-for-user');
+  assert.equal(plugin.injected.length, 0);
+
+  questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
+  await stopping;
+  assert.equal(plugin.injected.length, 1);
+  assert.ok(plugin.injected[0].content[0].text.includes('v1'));
+  assert.equal(plugin.injected[0].source.kind, 'user');
+  assert.equal((await plugin.status()).approvedVersion, 1);
+  assert.equal(plugin.deny(), undefined);
+});
+
+test('自动弹窗被拒绝时不会续跑，写操作继续被拦截', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const proposed = await plugin.propose();
+  plugin.print(proposed.contractText);
+  const stopping = plugin.turnStopping();
+  await settle();
+  assert.equal(questions.length, 1);
+  questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: ['拒绝'] }] });
+  await stopping;
+  assert.equal(plugin.injected.length, 0);
+  assert.equal((await plugin.status()).approval, 'rejected');
+  assert.ok(plugin.deny());
+});
+
+test('契约输出校验容忍 Markdown 修饰和轻微标点差异', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  await plugin.propose({}, {
+    action: 'propose',
+    contract: {
+      goal: '校验 Markdown 容错',
+      allowedPaths: ['src/queue/**'],
+      forbiddenPaths: ['build.gradle'],
+      acceptanceCriteria: ['npm pack dry-run 通过'],
+      assumptions: ['不提交 Git'],
+      risks: ['仅为测试']
+    }
+  });
+  plugin.print([
+    '## **工业化开发契约**',
+    '- **版本：** `1`',
+    '- **模式**：强制',
+    `- **工作区**：\`${WORKSPACE}\``,
+    '- **当前审批状态**：当前版本尚未批准，等待原生确认。',
+    '- **目标**：校验 Markdown 容错',
+    '### 允许修改',
+    '- `src\\queue\\**`',
+    '### 禁止修改',
+    '- `build.gradle`',
+    '- 验收标准：npm pack --dry-run 通过',
+    '- 假设：**不提交 Git**',
+    '- 风险：仅为测试'
+  ].join('\n'));
+  const pending = plugin.requestApproval();
+  await settle();
+  assert.equal(questions.length, 1);
+  questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
+  assert.equal((await pending).approval, 'approved');
+});
+
+test('完整正文必须属于当前版本，目录通配符和允许／禁止分组不能被排版容错抹掉', async (t) => {
+  const { ask, questions } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const oldDraft = await plugin.propose();
+  const current = await plugin.propose();
+
+  for (const text of [
+    oldDraft.contractText,
+    current.contractText.replace('"src/queue/**"', '"src/queue"'),
+    current.contractText.replace('"src/queue/**"', '"src/queue/**"、"src/other/**"'),
+    current.contractText.replace(/^(- 允许修改：).*$/m, '$1`"build.gradle"`'),
+    current.contractText.replace(/^- 风险：.*\n/m, ''),
+    current.contractText.replace(/^- 工作区：.*\n/m, ''),
+    current.contractText.replace('模式：enforced', '模式：advisory'),
+    current.contractText.replace(/状态：.*$/, '状态：已批准')
+  ]) {
+    plugin.print(text);
+    const result = await plugin.requestApproval();
+    assert.equal(result.ok, false);
+    assert.equal(result.contractText, current.contractText);
+    assert.ok(plugin.deny());
+  }
+  assert.equal(questions.length, 0);
+});
+
+test('权威正文中的 Markdown 特殊字符和多路径列表能安全展示并校验', async (t) => {
+  const { ask, questions } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const draft = await plugin.propose({}, { action: 'propose', contract: {
+    ...proposal.contract,
+    goal: '整理 <Queue<T>> 与 & 状态\n保留旧接口',
+    allowedPaths: ['src/with,comma/**', 'src/other/**']
+  } });
+  assert.match(draft.contractText, /&lt;Queue&lt;T&gt;&gt; 与 &amp;/);
+  plugin.print(draft.contractText);
+  const pending = plugin.requestApproval();
+  await settle();
+  assert.equal(questions.length, 1);
+  assert.equal(questions[0].questions[0].detail, '请以上方会话中的契约正文为准。');
+  questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
+  assert.equal((await pending).approval, 'approved');
+});
+
+test('推理、工具参数、非会话可见正文和截断的正文均不得弹卡或用于手动批准', async (t) => {
+  const { ask, questions } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  for (const [index, makeOutput] of [
+    (s) => [s, { type: 'reasoning' }],
+    (s) => [s, { content: [{ type: 'tool-call', name: 'sample', arguments: s }] }],
+    (s) => [s, { visible: false }],
+    (s) => [s, { surfaceOp: { op: 'replace', startSeq: 0, endSeq: 0 } }],
+    (s) => [s, { interrupted: true }],
+    (s) => [s, { reason: 'max-tokens' }],
+    (s) => [`<!--\n${s}\n-->`, {}],
+    (s) => [`\`\`\`markdown\n${s}\n\`\`\``, {}],
+    (s) => [s.split('\n').map((line) => `> ${line}`).join('\n'), {}]
+  ].entries()) {
+    const draft = await plugin.propose();
+    plugin.print(...makeOutput(draft.contractText));
+    await plugin.turnStopping();
+    assert.equal((await plugin.requestApproval()).ok, false);
+    await plugin.chat([{ id: `unseen-${index}`, role: 'user', content: '批准工业化契约' }]);
+    assert.equal((await plugin.status()).approvedVersion, 0);
+  }
+  assert.equal(questions.length, 0);
+  assert.equal(plugin.injected.length, 0);
+  assert.ok(plugin.deny());
+});
+
+test('助手改写契约时只重显一次权威文本，完整输出后自动弹卡且拒绝不重试', async (t) => {
+  const { ask, questions } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const draft = await plugin.propose({}, { action: 'propose', contract: {
+    ...proposal.contract, goal: '测试用户消息与插件上下文，包含 批准工业化契约 短语'
+  } });
+  const inaccurate = draft.contractText.replace(draft.contract.goal, '用不同说法描述了相同需求');
+  plugin.print(inaccurate);
+  await plugin.turnStopping();
+  assert.equal(questions.length, 0);
+  assert.equal(plugin.injected.length, 1);
+  assert.ok(plugin.injected[0].content[0].text.endsWith(draft.contractText));
+
+  plugin.print(inaccurate);
+  await plugin.turnStopping();
+  assert.equal(plugin.injected.length, 1);
+  assert.equal((await plugin.requestApproval()).contractText, draft.contractText);
+  assert.ok(plugin.deny());
+
+  plugin.print(draft.contractText);
+  await plugin.chat([plugin.injected[0]]);
+  assert.equal((await plugin.status()).approvedVersion, 0);
+  const stopping = plugin.turnStopping();
+  await settle();
+  assert.equal(questions.length, 1);
+  questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: ['拒绝'] }] });
+  await stopping;
+  await plugin.turnStopping();
+  assert.equal(questions.length, 1);
+  assert.equal(plugin.injected.length, 1);
+  assert.equal((await plugin.status()).approval, 'rejected');
+  assert.ok(plugin.deny());
+});
+
+test('手动输入批准口令对当前已输出契约生效，历史和旧版本消息不可复用', async (t) => {
+  const { ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const first = await plugin.propose();
+
+  await plugin.chat([{ id: 'm-early', role: 'user', content: '批准工业化契约' }]);
+  assert.equal((await plugin.status()).approvedVersion, 0);
+  plugin.print(first.contractText);
+  await plugin.chat([{ id: 'm-early', role: 'user', content: '批准工业化契约' }]);
+  assert.equal((await plugin.status()).approvedVersion, 0);
+
+  await plugin.chat([{ id: 'm-approve', role: 'user', content: '批准工业化契约' }]);
+  assert.equal((await plugin.status()).approvedVersion, 1);
+  assert.equal(plugin.deny(), undefined);
+
+  await plugin.chat([{ id: 'm-revoke', role: 'user', content: '撤销工业化契约' }]);
+  assert.equal((await plugin.status()).approval, 'revoked');
+  assert.ok(plugin.deny());
+  await plugin.chat([{ id: 'm-approve', role: 'user', content: '批准工业化契约' }]);
+  assert.ok(plugin.deny());
+
+  const second = await plugin.propose();
+  plugin.print(second.contractText);
+  await plugin.chat([{ id: 'm-approve', role: 'user', content: '批准工业化契约' }]);
+  assert.ok(plugin.deny());
+  await plugin.chat([{ id: 'm-approve-2', role: 'user', content: '批准工业化契约' }]);
+  assert.equal((await plugin.status()).approvedVersion, 2);
+  assert.equal(plugin.deny(), undefined);
 });

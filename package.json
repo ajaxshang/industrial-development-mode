@@ -7,15 +7,16 @@
     "dsh": "^0.4.0-rc.1"
   },
   "exports": {
-    ".": "./index.js",
-    "./client": "./client.js",
+    ".": "./adapters/harness/index.js",
+    "./core": "./packages/core/index.js",
+    "./client": "./adapters/harness/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
-    "index.js",
-    "client.js",
+    "adapters/harness",
+    "packages/core",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
