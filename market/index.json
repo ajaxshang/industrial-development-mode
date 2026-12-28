@@ -21,12 +21,12 @@
       },
       "versions": [
         {
-          "version": "0.1.1",
-          "publishTimestamp": 1798444800,
+          "version": "0.1.2",
+          "publishTimestamp": 1798452884,
           "source": {
             "type": "git",
             "url": "https://github.com/ajaxshang/industrial-development-mode.git",
-            "commit": "e6dc764691dc73038c99ac4509094c5379695c93"
+            "commit": "4f35e0992e6ca1dfacd53a084d290c3c7f153f36"
           },
           "engines": {
             "dsh": "^0.4.0-rc.1"
