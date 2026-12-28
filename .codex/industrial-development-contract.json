@@ -1,24 +1,20 @@
 {
-  "version": 2,
+  "version": 3,
   "mode": "enforced",
   "approved": true,
-  "goal": "将当前工业化开发模式插件发布为同事可升级的 v0.1.1：保留本次普通聊天误弹窗修复，移除阻碍市场生成的 private 标记，新增 DSH 插件市场索引，提交并推送到现有 Gitea main。",
+  "goal": "将已准备好的工业化开发模式插件 v0.1.1 发布到公开 GitHub 仓库 ajaxshang/industrial-development-mode，更新插件市场索引为 GitHub HTTPS 源，并验证同事可通过 DSH Discover 发现该插件。",
   "allowedPaths": [
-    "package.json",
-    "adapters/harness/index.js",
-    "tests/harness/index.test.js",
     "market/index.json",
     ".codex/industrial-development-contract.json",
     "memory/MEMORY.md",
-    "memory/short-2026-12-28-契约误弹窗修复.md",
     "memory/short-2026-12-28-插件升级发布.md"
   ],
   "forbiddenPaths": [
+    "package.json",
+    "adapters/harness/**",
+    "tests/**",
     "packages/core/**",
     "adapters/codex/**",
-    "tests/core/**",
-    "tests/codex/**",
-    "package.json",
     "cordis.patch.yml",
     "locale/**",
     "docs/**",
@@ -30,21 +26,21 @@
     "工作区外文件及其他未列入允许清单的路径"
   ],
   "acceptanceCriteria": [
-    "package.json 版本从 0.1.0 递增到 0.1.1，并移除 private 标记，使插件可被索引生成器识别；保留当前已验证的 Harness 修复。",
-    "新增格式为 1 的 market/index.json，列出插件标题、描述、仓库、v0.1.1、不可变 Git commit 和 DSH 兼容范围。",
-    "运行 Harness、共享核心、Codex 测试，执行语法、JSON、打包和 git diff 检查。",
-    "创建中文 Git 提交并推送 main；创建并推送 v0.1.1 tag，远程提交和标签可核对。",
-    "若当前 Gitea 只有 HTTP 而无 HTTPS，不能宣称 Discover 可安装：保留已发布索引和版本结果，并明确记录必须补 HTTPS 后同事才能通过 DSH 插件市场安装升级。"
+    "market/index.json 的 repository 和 Git source 更新为 https://github.com/ajaxshang/industrial-development-mode，并固定到 v0.1.1 的不可变提交 e6dc764691dc73038c99ac4509094c5379695c93。",
+    "创建或确认公开 GitHub 仓库 ajaxshang/industrial-development-mode，并推送当前 main 历史、包含插件索引的最新提交和 v0.1.1 标签。",
+    "运行索引 JSON、现有自动化测试、语法和 git diff 检查；不修改插件代码或版本号。",
+    "验证 GitHub raw 索引和仓库页面可通过 HTTPS 访问，并报告 DSH Discover 的同事配置入口。",
+    "保留 Gitea main 认证失败和 HTTP 限制记录；不宣称未验证的自动静默更新。"
   ],
   "assumptions": [
-    "使用现有 origin：http://221.122.67.143:13000/bdznproduct/industrial-development-mode.git，不修改远程地址或仓库权限。",
-    "本次发布包含当前工作树中本任务之前已完成但尚未提交的契约误弹窗修复和相关测试。",
-    "不会处理已有的 industrial-development-mode.zip，不重启 DSH，不修改 Profile 配置。",
-    "Git 提交和推送属于用户明确要求的发布动作；不推送任何契约禁止路径或未跟踪文件。"
+    "用户已明确授权将仓库设为 Public，并确认仓库名为 ajaxshang/industrial-development-mode。",
+    "GitHub CLI 或当前 Git 凭据已具备 ajaxshang 账号的仓库创建/推送权限；如果凭据缺失，停止并报告，不索取密码或令牌。",
+    "沿用本地已有 v0.1.1 代码和提交，不重新修改业务文件，不处理 industrial-development-mode.zip。",
+    "GitHub 仓库发布后，同事仍需启用 Custom plugin indexes 并添加 raw/index.json；DSH 只在发现更新后要求用户确认安装。"
   ],
   "risks": [
-    "Gitea 当前仅验证到 HTTP，DSH 市场的 Git source 可能因 HTTPS 要求拒绝安装；这不是代码发布失败，而是基础设施协议限制。",
-    "同事的 DSH 需要启用 Custom plugin indexes 并添加 market/index.json 地址；索引配置按 Profile 保存，不会自动传播。",
-    "DSH 插件市场不会静默自动更新，发布后同事仍需在 Update available 提示中确认安装。"
+    "公开仓库会暴露当前仓库全部已提交内容及历史，包含此前已推送到 Gitea 的提交历史。",
+    "如果 GitHub 仓库已存在且内容不同，推送可能遇到非快进或保护分支；不强制覆盖远程历史。",
+    "GitHub raw 缓存或仓库权限变化可能导致索引短时不可见。"
   ]
 }

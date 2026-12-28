@@ -17,7 +17,7 @@
       },
       "author": "bdznproduct",
       "repository": {
-        "url": "http://221.122.67.143:13000/bdznproduct/industrial-development-mode"
+        "url": "https://github.com/ajaxshang/industrial-development-mode"
       },
       "versions": [
         {
@@ -25,7 +25,7 @@
           "publishTimestamp": 1798444800,
           "source": {
             "type": "git",
-            "url": "http://221.122.67.143:13000/bdznproduct/industrial-development-mode.git",
+            "url": "https://github.com/ajaxshang/industrial-development-mode.git",
             "commit": "e6dc764691dc73038c99ac4509094c5379695c93"
           },
           "engines": {
