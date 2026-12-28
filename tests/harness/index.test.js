@@ -657,6 +657,21 @@ test('契约输出后回合结束会自动弹卡，批准后同一回合自动�
   assert.equal(plugin.deny(), undefined);
 });
 
+test('契约输出后的普通聊天不会复用历史契约再次弹卡', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const proposed = await plugin.propose();
+
+  plugin.print(proposed.contractText, { turn: 1 });
+  plugin.print('这是后续普通聊天回复。', { turn: 2 });
+  await plugin.turnStopping();
+
+  assert.equal(questions.length, 0);
+  assert.equal(plugin.injected.length, 0);
+  assert.equal((await plugin.status()).approval, 'required');
+  assert.ok(plugin.deny());
+});
+
 test('自动弹窗被拒绝时不会续跑，写操作继续被拦截', async (t) => {
   const { questions, ask } = captureQuestions();
   const plugin = mount(mockPersistence(t), ask);

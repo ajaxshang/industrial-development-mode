@@ -487,21 +487,22 @@ async function contractDisplayInSession(session, state, { workspaceRoot, turn } 
   const nodes = session?.surface?.nodes;
   if (!Array.isArray(nodes)) return { complete: false, repairable: false };
   const surface = new Set(nodes);
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const event = events[i];
-    if (!Number.isInteger(event?.seq)) continue;
-    if (event.seq < baseline) break;
-    if (event.type !== 'assistant/message' || event.surfaceOp !== 'append' || !surface.has(event.seq)) continue;
-    const display = parseVisibleFields(plainAssistantText(event));
-    if (!display) continue;
-    const { fields, invalid } = display;
-    const presentedVersion = displayVersion(fields.get('版本')?.join(' ') ?? '');
-    return {
-      complete: !invalid && completeDisplay(fields, draft, version, workspaceRoot),
-      repairable: turn !== undefined && event.data?.turn === turn && (!presentedVersion || presentedVersion === String(version))
-    };
-  }
-  return { complete: false, repairable: false };
+  // 只检查提案基线之后最后一条可见助手消息，不能跳过普通回复复用更早的契约。
+  const latest = [...events].reverse().find((event) => Number.isInteger(event?.seq)
+    && event.seq >= baseline
+    && event.type === 'assistant/message'
+    && event.surfaceOp === 'append'
+    && surface.has(event.seq));
+  if (!latest) return { complete: false, repairable: false };
+
+  const display = parseVisibleFields(plainAssistantText(latest));
+  if (!display) return { complete: false, repairable: false };
+  const { fields, invalid } = display;
+  const presentedVersion = displayVersion(fields.get('版本')?.join(' ') ?? '');
+  return {
+    complete: !invalid && completeDisplay(fields, draft, version, workspaceRoot),
+    repairable: turn !== undefined && latest.data?.turn === turn && (!presentedVersion || presentedVersion === String(version))
+  };
 }
 
 function contractResponse(draft, version, mode, workspaceRoot, approval) {

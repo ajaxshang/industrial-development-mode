@@ -1,24 +1,50 @@
 {
-  "version": 3,
+  "version": 2,
   "mode": "enforced",
-  "harnessSessionMode": "advisory",
   "approved": true,
-  "goal": "移除 DeepSeek Harness 强制模式确认卡里与上方会话重复的契约全文；保留版本提示、允许一次和拒绝。",
-  "allowedPaths": ["adapters/harness/index.js", "adapters/harness/client.js", "tests/harness/index.test.js", "docs/DETAIL.md", ".codex/industrial-development-contract.json", "memory/MEMORY.md", "memory/short-2026-12-28-精简确认卡.md"],
-  "forbiddenPaths": ["src/hello.js", "AGENTS.md", "adapters/codex/**", "packages/core/**", "package.json", "cordis.patch.yml", "locale/**", ".git/**", "node_modules/**", "tmp/**", "工作区外文件及其他未列入允许清单的路径"],
+  "goal": "将当前工业化开发模式插件发布为同事可升级的 v0.1.1：保留本次普通聊天误弹窗修复，移除阻碍市场生成的 private 标记，新增 DSH 插件市场索引，提交并推送到现有 Gitea main。",
+  "allowedPaths": [
+    "package.json",
+    "adapters/harness/index.js",
+    "tests/harness/index.test.js",
+    "market/index.json",
+    ".codex/industrial-development-contract.json",
+    "memory/MEMORY.md",
+    "memory/short-2026-12-28-契约误弹窗修复.md",
+    "memory/short-2026-12-28-插件升级发布.md"
+  ],
+  "forbiddenPaths": [
+    "packages/core/**",
+    "adapters/codex/**",
+    "tests/core/**",
+    "tests/codex/**",
+    "package.json",
+    "cordis.patch.yml",
+    "locale/**",
+    "docs/**",
+    "src/**",
+    ".git/**",
+    "node_modules/**",
+    "tmp/**",
+    "industrial-development-mode.zip",
+    "工作区外文件及其他未列入允许清单的路径"
+  ],
   "acceptanceCriteria": [
-    "完整契约只在会话正文展示；强制模式确认卡仅保留指向上方正文的简短提示、当前版本、允许一次和拒绝，不重复显示目标、路径或验收条款。",
-    "Host 不再把完整契约传入确认卡；宿主通用回退仍可发起确认，只携带兼容接口需要的简短提示。",
-    "先展示再弹卡、版本绑定、批准与拒绝、写入门禁均保持不变；建议、关闭和独立仓库规则不作修改。",
-    "更新测试与说明，运行 Harness、共享核心及 Codex 测试和语法、差异检查；重载后的真实界面效果与自动化结果分开报告。"
+    "package.json 版本从 0.1.0 递增到 0.1.1，并移除 private 标记，使插件可被索引生成器识别；保留当前已验证的 Harness 修复。",
+    "新增格式为 1 的 market/index.json，列出插件标题、描述、仓库、v0.1.1、不可变 Git commit 和 DSH 兼容范围。",
+    "运行 Harness、共享核心、Codex 测试，执行语法、JSON、打包和 git diff 检查。",
+    "创建中文 Git 提交并推送 main；创建并推送 v0.1.1 tag，远程提交和标签可核对。",
+    "若当前 Gitea 只有 HTTP 而无 HTTPS，不能宣称 Discover 可安装：保留已发布索引和版本结果，并明确记录必须补 HTTPS 后同事才能通过 DSH 插件市场安装升级。"
   ],
   "assumptions": [
-    "本次代码只精简确认卡；对关闭模式仅报告已核对的会话事实，不删改仓库规则或测试文件。",
-    "DSH 原生审批接口要求提供 detail，因此通用卡只收到指向上方正文的一句提示而非契约全文。",
-    "不重启正在使用的实例，不改 Profile 或权限，不提交或推送 Git。"
+    "使用现有 origin：http://221.122.67.143:13000/bdznproduct/industrial-development-mode.git，不修改远程地址或仓库权限。",
+    "本次发布包含当前工作树中本任务之前已完成但尚未提交的契约误弹窗修复和相关测试。",
+    "不会处理已有的 industrial-development-mode.zip，不重启 DSH，不修改 Profile 配置。",
+    "Git 提交和推送属于用户明确要求的发布动作；不推送任何契约禁止路径或未跟踪文件。"
   ],
   "risks": [
-    "若用户只看到确认卡而未看上方消息，需要先回看聊天正文；卡片提示保留版本以便核对。",
-    "已有待确认的旧卡不会被这次源码改动追溯更新；桌面实例重新加载后的新卡才应用新展示。"
+    "Gitea 当前仅验证到 HTTP，DSH 市场的 Git source 可能因 HTTPS 要求拒绝安装；这不是代码发布失败，而是基础设施协议限制。",
+    "同事的 DSH 需要启用 Custom plugin indexes 并添加 market/index.json 地址；索引配置按 Profile 保存，不会自动传播。",
+    "DSH 插件市场不会静默自动更新，发布后同事仍需在 Update available 提示中确认安装。"
   ]
 }
