@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Industrial development mode",
+    "description": "Turns a natural-language development request into a boundary contract and blocks write tools until the contract is explicitly approved.",
+    "detail": "docs/DETAIL.md"
+  }
+}

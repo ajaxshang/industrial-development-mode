@@ -1,0 +1,4 @@
+- insert:
+    - id: industrial-development-mode
+      name: '@local/industrial-development-mode'
+      config: {}

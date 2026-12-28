@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Industrial development mode">
+  <rect x="5" y="5" width="54" height="54" rx="12" fill="#1f2937"/>
+  <path d="M18 20h28v8H18zM18 32h18v8H18zM18 44h28v4H18z" fill="#60a5fa"/>
+  <path d="M42 32l5 5-5 5" fill="none" stroke="#34d399" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
