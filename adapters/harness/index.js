@@ -27,7 +27,7 @@ const ENFORCED_PROMPT = [
   'The contract must state the goal, allowedPaths, forbiddenPaths, acceptanceCriteria, assumptions, and risks.',
   'Do not write until the user approves the complete contract.',
   'Calling industrial_contract(action="propose", ...) only creates the draft and returns its contractText; it does not show the confirmation card or wait for approval.',
-  'After propose returns, copy its complete contractText into a normal, visible assistant message under the heading “工业化开发契约”. Preserve all field values, mode, version and status, including empty fields. Do not paraphrase it or put it only in reasoning or a tool call.',
+  'After propose returns, copy its complete contractText into a normal, visible assistant message under the heading “工业化开发契约”. Preserve all field values, mode and status, including empty fields, and preserve the final three-line end marker exactly, including “║      工业化开发契约 · 结束          ║”. Do not paraphrase it or put it only in reasoning or a tool call.',
   'Once that contract message is complete, the plugin automatically opens the native confirmation card when you end the turn without another tool call; you may also call industrial_contract(action="request_approval") in a later tool call. Never call propose and request_approval in the same assistant message.',
   'In enforced mode only the user clicking “允许一次” on the current version authorizes writing; request_approval waits for that decision.',
   'If the user explicitly types “批准工业化契约” after the contract is visible, treat it as approval of the current version. Never ask the user to type an approval phrase.',
@@ -366,6 +366,9 @@ async function readSessionEvents(session, fromSeq) {
 }
 
 const CONTRACT_HEADING = '工业化开发契约';
+const CONTRACT_END_TOP = '╔════════════════════════════════════╗';
+const CONTRACT_END_MARKER = '║      工业化开发契约 · 结束          ║';
+const CONTRACT_END_BOTTOM = '╚════════════════════════════════════╝';
 const FIELD_LABEL = /^(版本|模式|工作区|目标|允许修改|禁止修改|验收标准|假设|风险|当前审批状态|审批状态|当前状态|状态)(?:\s*[：:]\s*(.*))?$/;
 const EMPTY_FIELD = /^(?:[（(](?:无|未设置)[）)]|无|未设置)$/;
 
@@ -385,6 +388,8 @@ function parseVisibleFields(text) {
   let fence = '';
   let fields;
   let current;
+  let ended = false;
+  let ending = false;
   for (const raw of rows) {
     const opening = raw.trim().match(/^(`{3,}|~{3,})/);
     if (opening) {
@@ -396,9 +401,29 @@ function parseVisibleFields(text) {
     if (fence || /^\s*>/.test(raw)) continue;
     const line = stripLineMarkup(raw);
     if (!line) continue;
+    if (ended) return { fields, invalid: true, ended };
+    if (line === CONTRACT_END_TOP) {
+      if (!fields || !fields.size || ending) return { fields, invalid: true, ended: false };
+      ending = true;
+      current = undefined;
+      continue;
+    }
+    if (line === CONTRACT_END_MARKER) {
+      if (!ending) return { fields, invalid: true, ended: false };
+      continue;
+    }
+    if (line === CONTRACT_END_BOTTOM) {
+      if (!ending) return { fields, invalid: true, ended: false };
+      ending = false;
+      ended = true;
+      current = undefined;
+      continue;
+    }
     if (line === CONTRACT_HEADING) {
-      if (fields) return { fields, invalid: true };
-      fields = new Map();
+      // Models may add a plain heading before the canonical Markdown heading.
+      // Treat repeated headings as harmless only before any contract field.
+      if (!fields) fields = new Map();
+      else if (fields.size) return { fields, invalid: true, ended };
       continue;
     }
     if (!fields) continue;
@@ -412,7 +437,7 @@ function parseVisibleFields(text) {
       fields.get(current).push(line);
     }
   }
-  return fields ? { fields, invalid: false } : null;
+  return fields ? { fields, invalid: ending || !ended, ended } : null;
 }
 
 function normalizeProse(value) {
@@ -500,7 +525,7 @@ async function contractDisplayInSession(session, state, { workspaceRoot, turn } 
   const { fields, invalid } = display;
   const presentedVersion = displayVersion(fields.get('版本')?.join(' ') ?? '');
   return {
-    complete: !invalid && completeDisplay(fields, draft, version, workspaceRoot),
+    complete: !invalid && display.ended && completeDisplay(fields, draft, version, workspaceRoot),
     repairable: turn !== undefined && latest.data?.turn === turn && (!presentedVersion || presentedVersion === String(version))
   };
 }
@@ -518,7 +543,11 @@ function contractResponse(draft, version, mode, workspaceRoot, approval) {
       `## ${CONTRACT_HEADING}`,
       ...lines.map((line) => `- ${line}`),
       '',
-      `状态：${APPROVAL_TEXT[approval]}`
+      `状态：${APPROVAL_TEXT[approval]}`,
+      '',
+      '╔════════════════════════════════════╗',
+      CONTRACT_END_MARKER,
+      '╚════════════════════════════════════╝'
     ].join('\n'),
     approval
   };

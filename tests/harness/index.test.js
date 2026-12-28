@@ -672,6 +672,40 @@ test('契约输出后的普通聊天不会复用历史契约再次弹卡', async
   assert.ok(plugin.deny());
 });
 
+test('契约结束标志控制弹卡，并容忍前置重复标题', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const proposed = await plugin.propose();
+
+  plugin.print(`工业化开发契约\n\n${proposed.contractText}`);
+  const stopping = plugin.turnStopping();
+  await settle();
+  assert.equal(questions.length, 1);
+  questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
+  await stopping;
+  assert.equal((await plugin.status()).approvedVersion, 1);
+});
+
+test('缺少或破坏契约结束标志时不弹卡', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const proposed = await plugin.propose();
+  const marker = [
+    '╔════════════════════════════════════╗',
+    '║      工业化开发契约 · 结束          ║',
+    '╚════════════════════════════════════╝'
+  ].join('\n');
+
+  plugin.print(proposed.contractText.replace(`\n${marker}`, ''));
+  await plugin.turnStopping();
+  assert.equal(questions.length, 0);
+
+  plugin.print(`${proposed.contractText}\n额外报告`);
+  await plugin.turnStopping();
+  assert.equal(questions.length, 0);
+  assert.ok(plugin.deny());
+});
+
 test('自动弹窗被拒绝时不会续跑，写操作继续被拦截', async (t) => {
   const { questions, ask } = captureQuestions();
   const plugin = mount(mockPersistence(t), ask);
@@ -714,7 +748,11 @@ test('契约输出校验容忍 Markdown 修饰和轻微标点差异', async (t) 
     '- `build.gradle`',
     '- 验收标准：npm pack --dry-run 通过',
     '- 假设：**不提交 Git**',
-    '- 风险：仅为测试'
+    '- 风险：仅为测试',
+    '',
+    '╔════════════════════════════════════╗',
+    '║      工业化开发契约 · 结束          ║',
+    '╚════════════════════════════════════╝'
   ].join('\n'));
   const pending = plugin.requestApproval();
   await settle();
@@ -737,10 +775,15 @@ test('完整正文必须属于当前版本，目录通配符和允许／禁止�
     current.contractText.replace(/^- 风险：.*\n/m, ''),
     current.contractText.replace(/^- 工作区：.*\n/m, ''),
     current.contractText.replace('模式：enforced', '模式：advisory'),
-    current.contractText.replace(/状态：.*$/, '状态：已批准')
+    current.contractText.replace(/^状态：.*$/m, '状态：已批准')
   ]) {
     plugin.print(text);
-    const result = await plugin.requestApproval();
+    const resultPromise = plugin.requestApproval();
+    await settle();
+    if (questions.length > 0) {
+      questions.at(-1).resolve({ answers: [{ id: 'industrial-contract', selected: ['拒绝'] }] });
+    }
+    const result = await resultPromise;
     assert.equal(result.ok, false);
     assert.equal(result.contractText, current.contractText);
     assert.ok(plugin.deny());

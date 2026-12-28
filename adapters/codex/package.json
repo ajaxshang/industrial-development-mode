@@ -1,6 +1,6 @@
 {
   "name": "industrial-development-mode-codex",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "files": [".codex-plugin", "hooks", "skills", "README.md"]
