@@ -36,7 +36,7 @@ const APPROVAL_TEXT = {
   unavailable: '原生确认卡片或交互界面不可用，写操作仍被拦截。请在已打开且可交互的会话中重新提出契约。',
   revoked: '本版本的审批已撤销，写操作仍被拦截。',
   superseded: '此版本已被新契约替代，原审批失效。',
-  required: '当前版本尚未批准。请提出契约并使用原生确认卡片确认。'
+  required: '当前版本尚未批准。请先在会话中输出契约，再由用户点击「允许一次」确认。'
 };
 const MAX_PERSISTED_SESSIONS = 200;
 const IS_WINDOWS = process.platform === 'win32';
@@ -112,6 +112,7 @@ function serializeState(state) {
     draftVersion: state.draftVersion,
     approvedVersion: state.approvedVersion,
     approvalFailure: state.approvalFailure,
+    draftBaselineSeq: state.draftBaselineSeq,
     consumedRevocations: [...state.consumedRevocations].slice(-50)
   };
 }
@@ -128,6 +129,7 @@ function createRuntimeState(saved, fallbackMode) {
     draftVersion,
     approvedVersion: approved ? draftVersion : 0,
     approvalFailure: APPROVAL_FAILURES.has(saved?.approvalFailure) ? saved.approvalFailure : null,
+    draftBaselineSeq: Number.isInteger(saved?.draftBaselineSeq) ? saved.draftBaselineSeq : 0,
     pendingApproval: null,
     seenMessageKeys: new Set(),
     proposalBaselineKeys: new Set(),
@@ -614,7 +616,7 @@ async function requestContractApproval(ctx, exec, lines, controller) {
       signal,
       questions: [{
         id: CONTRACT_QUESTION_ID,
-        question: '是否批准本次工业化开发契约？',
+        question: '是否批准上方已输出的工业化开发契约？',
         detail: contractQuestionDetail(lines),
         options: [{ label: CONTRACT_APPROVE }, { label: CONTRACT_REJECT }],
         intent: {
@@ -624,8 +626,8 @@ async function requestContractApproval(ctx, exec, lines, controller) {
           subject: { name: '工业化开发模式' },
           display: {
             question: {
-              en: 'Approve this industrial development contract?',
-              zh: '是否批准本次工业化开发契约？'
+              en: 'Approve the industrial development contract shown above?',
+              zh: '是否批准上方已输出的工业化开发契约？'
             },
             approve: {
               en: 'Allow once',
@@ -645,14 +647,74 @@ async function requestContractApproval(ctx, exec, lines, controller) {
   }
 }
 
+async function readSessionEvents(session) {
+  if (!session) return [];
+  try {
+    if (typeof session.readEvents === 'function') return await session.readEvents();
+    if (typeof session.snapshotEvents === 'function') return session.snapshotEvents();
+    if (Array.isArray(session.events)) return session.events;
+  } catch {
+    // 会话事件不可读时按“尚未输出契约”处理，继续拦截授权。
+  }
+  return [];
+}
+
+function contractIsVisible(text, draft) {
+  if (typeof text !== 'string' || !text.includes('工业化开发契约')) return false;
+  const haystack = text.replace(/\\/g, '');
+  if (!haystack.includes(draft.goal.replace(/\\/g, ''))) return false;
+  const values = [
+    ...draft.allowedPaths,
+    ...draft.forbiddenPaths,
+    ...draft.acceptanceCriteria,
+    ...draft.assumptions,
+    ...draft.risks
+  ].filter((value) => typeof value === 'string' && value.trim());
+  return values.every((value) => haystack.includes(value.replace(/\\/g, '')));
+}
+
+async function contractPrintedInSession(session, state) {
+  const events = await readSessionEvents(session);
+  const baseline = Number.isInteger(state.draftBaselineSeq) ? state.draftBaselineSeq : 0;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i];
+    if (!event || event.type !== 'assistant/message') continue;
+    if (typeof event.seq === 'number' && event.seq < baseline) break;
+    const message = event.data?.message ?? event.data;
+    if (contractIsVisible(textOf(message), state.draft)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function contractResponse(draft, version, mode, workspaceRoot, approval) {
+  const lines = contractLines(draft, version, mode, workspaceRoot);
+  return {
+    ok: true,
+    status: approval === 'approved' ? 'approved' : approval === 'superseded' ? 'superseded' : 'proposed',
+    version,
+    mode,
+    workspaceRoot: workspaceRoot ?? null,
+    contract: draft,
+    contractText: [
+      '## 工业化开发契约',
+      ...lines.map((line) => `- ${line}`),
+      '',
+      `状态：${APPROVAL_TEXT[approval]}`
+    ].join('\n'),
+    approval
+  };
+}
+
 function contractTool(ctx, states, sessionModes, store) {
   return {
     name: CONTRACT_TOOL,
-    description: '提出或查看工业化开发契约。强制模式提出时等待用户在原生确认卡片上选择；只有用户明确允许才能批准写操作。',
+    description: '提出、查看或请求确认工业化开发契约。propose 只生成并返回契约文本，不弹窗；必须先在会话中完整输出契约，再调用 action="request_approval" 弹出原生确认卡片。强制模式下只有用户允许当前版本才能写操作。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['propose', 'status'] },
+        action: { type: 'string', enum: ['propose', 'request_approval', 'status'] },
         contract: {
           type: 'object',
           properties: {
@@ -696,51 +758,80 @@ function contractTool(ctx, states, sessionModes, store) {
         const mode = state.mode;
         resetApproval(state);
         state.draft = draft;
+        // 只有提案之后产生的助手消息才算“已输出契约”，防止旧消息批准新版本。
+        state.draftBaselineSeq = Number.isInteger(exec.agent?.session?.seq) ? exec.agent.session.seq : 0;
         // 锁定本提案之前的历史消息，避免重复消费用户撤销指令。
         state.proposalBaselineKeys = new Set(state.seenMessageKeys);
         persistState(key, state, store);
 
-        const lines = contractLines(draft, version, mode, workspaceRoot);
-        let approval = 'not-requested';
-        if (mode === 'enforced') {
-          const controller = new AbortController();
-          state.pendingApproval = controller;
-          const outcome = await requestContractApproval(ctx, exec, lines, controller);
-          if (states.get(key) !== state || state.draft !== draft) {
-            approval = state.draft !== draft ? 'superseded' : 'cancelled';
-          } else if (state.pendingApproval !== controller || state.mode !== mode) {
-            approval = state.approvalFailure ?? 'cancelled';
-          } else {
-            state.pendingApproval = null;
-            if (outcome === 'allowed-once' && resolveWorkspaceRoot(ctx, exec) === workspaceRoot) {
-              state.approved = true;
-              state.approvedVersion = version;
-              approval = 'approved';
-            } else {
-              approval = outcome === 'allowed-once' ? 'cancelled' : outcome;
-              state.approvalFailure = approval;
-            }
-            persistState(key, state, store);
-          }
+        const approval = mode === 'enforced' ? 'required' : 'not-requested';
+        return {
+          ...contractResponse(draft, version, mode, workspaceRoot, approval),
+          nextAction: mode === 'enforced'
+            ? 'Now visibly print the complete contract in the conversation under the heading “工业化开发契约”. Only after that assistant message is visible, call industrial_contract(action="request_approval") to open the confirmation card; do not write until it returns approved.'
+            : 'Visibly print the complete contract in the conversation. No confirmation card is required in this mode.'
+        };
+      }
+
+      if (args?.action === 'request_approval') {
+        if (!state.draft) {
+          return { ok: false, error: '尚未提出契约，请先调用 industrial_contract(action="propose", contract=...)。' };
+        }
+        const draft = state.draft;
+        const version = state.draftVersion;
+        const mode = state.mode;
+        if (mode !== 'enforced') {
+          return {
+            ...contractResponse(draft, version, mode, workspaceRoot, 'not-requested'),
+            message: '当前模式不发起授权确认，无需调用 request_approval。'
+          };
+        }
+        if (state.approved && state.approvedVersion === version) {
+          return contractResponse(draft, version, mode, workspaceRoot, 'approved');
+        }
+        if (state.pendingApproval) {
+          return contractResponse(draft, version, mode, workspaceRoot, 'waiting-for-user');
+        }
+        if (state.approvalFailure) {
+          return {
+            ...contractResponse(draft, version, mode, workspaceRoot, state.approvalFailure),
+            ok: false,
+            error: `当前版本的确认已结束（${state.approvalFailure}），不会自动重新弹窗；如需重新确认，请重新提出契约并先输出新版本契约。`
+          };
+        }
+        if (!(await contractPrintedInSession(exec.agent?.session, state))) {
+          return {
+            ok: false,
+            error: '请先在会话中用普通助手消息完整输出当前版本契约（包含“工业化开发契约”标题、目标和全部路径/验收标准/假设/风险），再调用 industrial_contract(action="request_approval")。',
+            status: 'proposed',
+            version,
+            mode,
+            approval: 'required',
+            contract: draft
+          };
         }
 
-        const contractText = [
-          '## 工业化开发契约',
-          ...lines.map((line) => `- ${line}`),
-          '',
-          `状态：${APPROVAL_TEXT[approval]}`
-        ].join('\n');
-
-        return {
-          ok: true,
-          status: approval === 'approved' ? 'approved' : approval === 'superseded' ? 'superseded' : 'proposed',
-          version,
-          mode,
-          workspaceRoot: workspaceRoot ?? null,
-          contract: draft,
-          contractText,
-          approval
-        };
+        const controller = new AbortController();
+        state.pendingApproval = controller;
+        const outcome = await requestContractApproval(ctx, exec, contractLines(draft, version, mode, workspaceRoot), controller);
+        if (states.get(key) !== state || state.draft !== draft) {
+          return contractResponse(draft, version, mode, workspaceRoot, state.draft !== draft ? 'superseded' : 'cancelled');
+        }
+        if (state.pendingApproval !== controller || state.mode !== mode) {
+          return contractResponse(draft, version, mode, workspaceRoot, state.approvalFailure ?? 'cancelled');
+        }
+        state.pendingApproval = null;
+        let approval;
+        if (outcome === 'allowed-once' && resolveWorkspaceRoot(ctx, exec) === workspaceRoot) {
+          state.approved = true;
+          state.approvedVersion = version;
+          approval = 'approved';
+        } else {
+          approval = outcome === 'allowed-once' ? 'cancelled' : outcome;
+          state.approvalFailure = approval;
+        }
+        persistState(key, state, store);
+        return contractResponse(draft, version, mode, workspaceRoot, approval);
       }
 
       return {
@@ -820,11 +911,12 @@ export function apply(ctx, config = {}) {
         'In enforced or advisory mode, inspect the repository with read-only tools (read, glob, grep) and call industrial_contract(action="propose", contract=...) before writing.',
         'The contract must state the goal, allowedPaths, forbiddenPaths, acceptanceCriteria, assumptions, and risks.',
         'In enforced mode, do not write until the user approves the complete contract. In advisory mode, show the contract and explain risks, but the user may continue without approval.',
-        'In enforced mode the proposal waits for the user to click “允许一次” on a native confirmation card, and only an approved result of the current version authorizes writing.',
+        'Calling industrial_contract(action="propose", ...) only creates the draft and returns its contractText; it does not show the confirmation card or wait for approval.',
+        'After propose returns, first visibly print the complete contract in a normal assistant message under the heading “工业化开发契约”, showing goal, allowedPaths, forbiddenPaths, acceptanceCriteria, assumptions, risks, mode, version, and the current approval status; do not replace these fields with a summary.',
+        'Only after that contract message is visible, call industrial_contract(action="request_approval") in a later tool call to open the native confirmation card. Never call propose and request_approval in the same assistant message.',
+        'In enforced mode request_approval waits for the user to click “允许一次”; only an approved result of the current version authorizes writing.',
         'Before a contract exists or is approved in enforced mode, shell/terminal tools (pwsh, bash, terminal_send, cua_run_code) and file-mutating tools are blocked; use read, glob, grep and other read-only inspection tools for pre-contract checks.',
         'Never ask for a chat approval phrase, automatically retry a rejected or cancelled confirmation, or change the user’s DSH approval policy.',
-        'After proposing a contract, your next response must visibly print the complete contract under the heading “工业化开发契约”.',
-        'Show goal, allowedPaths, forbiddenPaths, acceptanceCriteria, assumptions, risks, mode, and the current approval status; do not replace these fields with a summary.',
         'Never expand the approved paths silently. If the contract is insufficient, stop and propose a revised contract.'
       ].join('\n')
     }));

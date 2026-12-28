@@ -245,6 +245,11 @@ function mockPersistence(t, initial) {
 function mount(storagePath, ask) {
   let tool, guard, api;
   const handlers = new Map();
+  const sessionEvents = [];
+  agent.session = {
+    seq: 0,
+    readEvents: async () => sessionEvents
+  };
   const ctx = {
     systemPrompt: { section: () => () => {} },
     tools: {
@@ -266,6 +271,15 @@ function mount(storagePath, ask) {
   const dispose = apply(ctx, { storagePath });
   return {
     propose: (exec = {}, value = proposal) => tool.execute(value, { agent, callId: 'call-1', ...exec }),
+    requestApproval: (exec = {}) => tool.execute({ action: 'request_approval' }, { agent, callId: 'call-2', ...exec }),
+    print(text) {
+      sessionEvents.push({
+        type: 'assistant/message',
+        seq: sessionEvents.length,
+        data: { message: { role: 'assistant', content: [{ type: 'text', text }] } }
+      });
+      agent.session.seq = sessionEvents.length;
+    },
     status: (target = agent) => tool.execute({ action: 'status' }, { agent: target }),
     deny: (file_path = 'src/queue/A.java', target = agent) => guard({ agent: target, name: 'edit', arguments: { file_path } }),
     chat: (messages) => handlers.get('agent/pre-step')({ agent, messages }, async () => ({ kind: 'continue' })),
@@ -287,10 +301,31 @@ function captureQuestions() {
   return { questions, ask };
 }
 
-test('原生确认卡片通过 userQuestions 展示完整契约；只有确认后开放本会话本版本内的路径', async (t) => {
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test('先输出完整契约再弹出确认；确认后开放本会话本版本内的路径', async (t) => {
   const { questions, ask } = captureQuestions();
   const plugin = mount(mockPersistence(t), ask);
-  const result = plugin.propose();
+  const proposed = await plugin.propose();
+  assert.equal(questions.length, 0);
+  assert.equal(proposed.status, 'proposed');
+  assert.equal(proposed.approval, 'required');
+  assert.ok(proposed.contractText.includes('工业化开发契约'));
+  assert.ok(proposed.nextAction.includes('request_approval'));
+  assert.equal((await plugin.status()).approval, 'required');
+  assert.ok(plugin.deny()?.reason.includes('尚未批准'));
+
+  // 会话里还没有输出契约时，不能弹出确认卡片
+  const tooEarly = await plugin.requestApproval();
+  assert.equal(tooEarly.ok, false);
+  assert.ok(tooEarly.error.includes('先在会话中'));
+  assert.equal(questions.length, 0);
+  assert.equal((await plugin.status()).approval, 'required');
+  assert.ok(plugin.deny());
+
+  plugin.print(proposed.contractText);
+  const resultPromise = plugin.requestApproval();
+  await settle();
   assert.equal(questions.length, 1);
   const request = questions[0];
   assert.equal(request.agent, agent);
@@ -302,6 +337,7 @@ test('原生确认卡片通过 userQuestions 展示完整契约；只有确认�
   assert.equal(question.intent.reject, '拒绝');
   assert.deepEqual(question.options.map((option) => option.label), ['允许一次', '拒绝']);
   assert.equal(question.intent.subject.name, '工业化开发模式');
+  assert.ok(question.question.includes('上方已输出'));
   for (const label of ['工业化开发契约', 'v1', 'enforced', '工作区', '测试原生审批', 'src/queue/**', 'build.gradle', '回归通过', '继续使用已有队列', '取消可能并发', '状态：等待用户确认']) {
     assert.ok(question.detail.includes(label), label);
   }
@@ -313,7 +349,9 @@ test('原生确认卡片通过 userQuestions 展示完整契约；只有确认�
   ]);
   assert.equal((await plugin.status()).approvedVersion, 0);
   request.resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
-  assert.equal((await result).approval, 'approved');
+  const result = await resultPromise;
+  assert.equal(result.approval, 'approved');
+  assert.equal(result.status, 'approved');
   assert.equal((await plugin.status()).approvedVersion, 1);
   assert.equal(plugin.deny(), undefined);
   assert.ok(plugin.deny('build.gradle')?.reason.includes('禁止路径'));
@@ -322,6 +360,9 @@ test('原生确认卡片通过 userQuestions 展示完整契约；只有确认�
   await plugin.chat([{ id: 'm3', role: 'user', content: '撤销工业化契约' }]);
   assert.equal((await plugin.status()).approval, 'revoked');
   assert.ok(plugin.deny());
+  const revokedRetry = await plugin.requestApproval();
+  assert.equal(revokedRetry.ok, false);
+  assert.equal(questions.length, 1);
 });
 
 test('拒绝、取消、无交互服务、异常和意外结果一律不授权', async (t) => {
@@ -339,7 +380,9 @@ test('拒绝、取消、无交互服务、异常和意外结果一律不授权',
     [async () => { const error = new Error('没有交互界面'); error.code = 'NO_PROVIDER'; throw error; }, 'unavailable']
   ]) {
     const plugin = mount(storagePath, ask);
-    const result = await plugin.propose();
+    const proposed = await plugin.propose();
+    plugin.print(proposed.contractText);
+    const result = await plugin.requestApproval();
     assert.equal(result.approval, expected);
     assert.equal(result.status, 'proposed');
     assert.equal((await plugin.status()).approvedVersion, 0);
@@ -350,12 +393,17 @@ test('拒绝、取消、无交互服务、异常和意外结果一律不授权',
   }
 });
 
-test('重提和中止会撤回旧卡，迟到的允许不能批准当前版本', async (t) => {
+test('重提和中止会撤回旧卡，旧版本输出不能批准新版本', async (t) => {
   const { questions, ask } = captureQuestions();
   const plugin = mount(mockPersistence(t), ask);
-  const initial = plugin.propose();
+  const first = await plugin.propose();
+  plugin.print(first.contractText);
+  const initial = plugin.requestApproval();
+  await settle();
+  assert.equal(questions.length, 1);
+
   const signal = new AbortController();
-  const replacement = plugin.propose({ callId: 'call-2', signal: signal.signal }, {
+  const second = await plugin.propose({ callId: 'call-2' }, {
     ...proposal, contract: { ...proposal.contract, goal: '新范围' }
   });
   assert.equal(questions[0].signal.aborted, true);
@@ -365,6 +413,16 @@ test('重提和中止会撤回旧卡，迟到的允许不能批准当前版本',
   assert.equal(previous.contract.goal, '测试原生审批');
   assert.equal((await plugin.status()).version, 2);
   assert.ok(plugin.deny());
+
+  const stale = await plugin.requestApproval();
+  assert.equal(stale.ok, false);
+  assert.equal(questions.length, 1);
+
+  plugin.print(second.contractText);
+  const replacement = plugin.requestApproval({ callId: 'call-3', signal: signal.signal });
+  await settle();
+  assert.equal(questions.length, 2);
+  assert.equal(questions[1].signal.aborted, false);
   signal.abort();
   assert.equal(questions[1].signal.aborted, true);
   questions[1].resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
@@ -375,19 +433,30 @@ test('重提和中止会撤回旧卡，迟到的允许不能批准当前版本',
 test('切换模式或会话释放会撤回旧卡，建议和关闭模式不发起审批', async (t) => {
   const { questions, ask } = captureQuestions();
   const plugin = mount(mockPersistence(t), ask);
-  const pending = plugin.propose();
+  const first = await plugin.propose();
+  plugin.print(first.contractText);
+  const pending = plugin.requestApproval();
+  await settle();
+  assert.equal(questions.length, 1);
   assert.equal(await plugin.setMode('advisory'), 'advisory');
   assert.equal(questions[0].signal.aborted, true);
   questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
   assert.equal((await pending).approval, 'cancelled');
-  assert.equal((await plugin.propose()).approval, 'not-requested');
+  const advisory = await plugin.propose();
+  assert.equal(advisory.approval, 'not-requested');
+  const advisoryRequest = await plugin.requestApproval();
+  assert.equal(advisoryRequest.approval, 'not-requested');
   assert.equal(plugin.deny(), undefined);
   assert.equal(await plugin.setMode('off'), 'off');
   assert.equal((await plugin.propose()).approval, 'not-requested');
   assert.equal(questions.length, 1);
   assert.equal(await plugin.setMode('enforced'), 'enforced');
   assert.ok(plugin.deny());
-  const next = plugin.propose();
+  const nextProposal = await plugin.propose();
+  plugin.print(nextProposal.contractText);
+  const next = plugin.requestApproval();
+  await settle();
+  assert.equal(questions.length, 2);
   plugin.disposeAgent();
   assert.equal(questions[1].signal.aborted, true);
   questions[1].resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
@@ -400,7 +469,9 @@ test('持久化只恢复版本匹配的已批准契约，重启后保持会话�
     sessions: { s2: { mode: 'enforced', draft: proposal.contract, approved: true, draftVersion: 2, approvedVersion: 1 } }
   });
   const first = mount(storagePath, async () => ({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] }));
-  assert.equal((await first.propose()).approval, 'approved');
+  const proposed = await first.propose();
+  first.print(proposed.contractText);
+  assert.equal((await first.requestApproval()).approval, 'approved');
   first.dispose();
 
   const second = mount(storagePath);
