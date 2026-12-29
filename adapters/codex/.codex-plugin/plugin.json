@@ -1,6 +1,6 @@
 {
   "name": "industrial-development-mode",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Contract-first development guardrails for Codex using skills and PreToolUse hooks.",
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json"

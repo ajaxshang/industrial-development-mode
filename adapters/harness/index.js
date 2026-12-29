@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { boundaryDenial, extractPatchPaths, extractShellWriteTargets, isMutatingCall, matchesAnyPattern, matchesPattern, normalizeRawPath, resolveCandidatePath, textOf } from '../../packages/core/index.js';
-export { boundaryDenial, extractPatchPaths, extractShellWriteTargets, isMutatingCall, matchesAnyPattern, matchesPattern, normalizeRawPath, resolveCandidatePath, textOf } from '../../packages/core/index.js';
+import { APPROVAL_TEXT, boundaryDenial as coreDenial, matchesAnyPattern, textOf } from '../../packages/core/index.js';
+import { buildCommand } from './build-commands.js';
+export { extractPatchPaths, extractShellWriteTargets, isMutatingCall, matchesAnyPattern, matchesPattern, normalizeRawPath, resolveCandidatePath, textOf } from '../../packages/core/index.js';
 
 export const inject = ['systemPrompt', 'tools'];
 
@@ -11,6 +12,8 @@ const CONTRACT_TOOL = 'industrial_contract';
 const CONTRACT_QUESTION_ID = 'industrial-contract';
 const CONTRACT_APPROVE = '允许一次';
 const CONTRACT_REJECT = '拒绝';
+const CONTRACT_REVISE = '修改契约';
+const REVISION_ID_PREFIX = 'industrial-contract-revision:';
 const DISPLAY_REPAIR_ID_PREFIX = 'industrial-contract-display-repair:';
 const PROMPT_SECTION = 'industrial-development-mode';
 const DEFAULT_MODE = 'enforced';
@@ -23,31 +26,22 @@ const ADVISORY_PROMPT = [
 ].join('\n');
 const ENFORCED_PROMPT = [
   'Industrial development mode for this session: enforced.',
-  'Inspect the repository with read-only tools (read, glob, grep) and call industrial_contract(action="propose", contract=...) before writing.',
+  'Do not propose a contract for recognized standalone app or component builds, packaging, build-tool clean, tests or artifact delivery. Run these directly via pwsh or bash, one literal command per call, using workdir inside the workspace. Examples: ./gradlew :app:assembleRelease, ./hvigorw assembleHar, xcodebuild -scheme App build, npm run build, cp build/map.aar dist/map.aar, zip dist/app.zip build/app.apk.',
+  'Use this exception only for trusted existing tasks that do not edit project files. If a build needs a fix, version bump, configuration or script change, stop before that change and get a contract. Do not chain commands or wrap them in another interpreter.',
+  'For pure builds prefer the standard wrapper in workdir and literal relative paths. Variables, redirects, wildcards, paths with spaces, custom scripts and unknown flags are not exempt. If the command is not recognized, use a supported standalone form only if equivalent; otherwise explain the limitation and follow the contract workflow.',
+  'For other writes, inspect the repository with read-only tools (read, glob, grep) and call industrial_contract(action="propose", contract=...) before writing.',
   'The contract must state the goal, allowedPaths, forbiddenPaths, acceptanceCriteria, assumptions, and risks.',
-  'Do not write until the user approves the complete contract.',
-  'Calling industrial_contract(action="propose", ...) only creates the draft and returns its contractText; it does not show the confirmation card or wait for approval.',
+  'Do not perform contract-controlled writes until the user approves the complete contract.',
+  'Calling industrial_contract(action="propose", ...) only creates the draft and returns its contractText; it does not ask for approval.',
   'After propose returns, copy its complete contractText into a normal, visible assistant message. Preserve both industrial-contract-title blocks exactly, including the opening title and the final “◆ 结束 ◆” block. Preserve all field values, mode and status, including empty fields. Do not paraphrase it, wrap the entire contract in a code block, or put it only in reasoning or a tool call.',
-  'Once that contract message is complete, the plugin automatically opens the native confirmation card when you end the turn without another tool call; you may also call industrial_contract(action="request_approval") in a later tool call. Never call propose and request_approval in the same assistant message.',
-  'In enforced mode only the user clicking “允许一次” on the current version authorizes writing; request_approval waits for that decision.',
+  'Once that contract message is complete, the plugin automatically shows a single-choice question when you end the turn without another tool call; you may also call industrial_contract(action="request_approval") in a later tool call. Never call propose and request_approval in the same assistant message.',
+  'Only an explicit “允许一次” selection approves the current version in this question. Do not ask a separate approval question. A revision request is not approval: clarify missing details or propose a revised contract for fresh approval.',
   'If the user explicitly types “批准工业化契约” after the contract is visible, treat it as approval of the current version. Never ask the user to type an approval phrase.',
-  'Before a contract exists or is approved in enforced mode, shell/terminal tools (pwsh, bash, terminal_send, cua_run_code) and file-mutating tools are blocked; use read, glob, grep and other read-only inspection tools for pre-contract checks.',
+  'Except for the recognized commands above, pwsh, bash, terminal_send, cua_run_code and file-mutating tools require approval. Use read, glob, grep for pre-contract checks.',
   'Never ask for a chat approval phrase, automatically retry a rejected or cancelled confirmation, or change the user’s DSH approval policy.',
   'Never expand the approved paths silently. If the contract is insufficient, stop and propose a revised contract.'
 ].join('\n');
-const REQUEST_FAILURES = new Set(['rejected', 'cancelled', 'unavailable']);
-const APPROVAL_FAILURES = new Set([...REQUEST_FAILURES, 'revoked']);
-const APPROVAL_TEXT = {
-  approved: '已批准本版本。',
-  'waiting-for-user': '等待用户在原生确认卡片上选择允许或拒绝。',
-  'not-requested': '当前模式不要求批准。',
-  rejected: '审批未通过（用户拒绝或关闭了确认卡片），写操作仍被拦截。如需重审，请重新提出契约。',
-  cancelled: '审批已取消，写操作仍被拦截。',
-  unavailable: '原生确认卡片或交互界面不可用，写操作仍被拦截。请在已打开且可交互的会话中重新提出契约。',
-  revoked: '本版本的审批已撤销，写操作仍被拦截。',
-  superseded: '此版本已被新契约替代，原审批失效。',
-  required: '当前版本尚未批准。请先在会话中输出契约，再由用户点击「允许一次」确认。'
-};
+const APPROVAL_FAILURES = new Set(['rejected', 'cancelled', 'unavailable', 'revoked', 'revision-requested']);
 const MAX_PERSISTED_SESSIONS = 200;
 
 function defaultStoragePath(ctx, config) {
@@ -168,6 +162,24 @@ function persistState(key, state, store) {
   store.setSession(key, serializeState(state));
 }
 
+// 仅 Harness 豁免明确的构建调用；不创建草稿、不改变批准状态，也不替代已批准的路径检查。
+export function boundaryDenial(exec, state, workspaceRoot) {
+  const build = exec?.agent && state.mode === 'enforced' && buildCommand(exec, workspaceRoot);
+  if (!build) return coreDenial(exec, state, workspaceRoot);
+  const { cwd, targets } = build;
+  if (state.draft && state.approved && state.approvedVersion === state.draftVersion) {
+    const denial = coreDenial(exec, state, workspaceRoot);
+    if (denial) return denial;
+    // 归档等工具的输出未必能被共享的 Shell 写入目标提取器识别。
+    for (const file_path of targets) {
+      const denied = coreDenial({ agent: exec.agent, name: 'write', arguments: { file_path } }, state, workspaceRoot);
+      if (denied) return denied;
+    }
+  } else if ([cwd, ...targets].some(item => matchesAnyPattern(item, state.draft?.forbiddenPaths, workspaceRoot))) {
+    return { reason: '构建工作目录或产物目标命中契约禁止路径。' };
+  }
+}
+
 function resolveWorkspaceRoot(ctx, exec) {
   try {
     const workingDirectory = ctx?.get?.('workingDirectory');
@@ -236,8 +248,8 @@ async function processPreStepMessages(state, payload, workspaceRoot) {
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i];
     if (!isUserMessage(msg)) continue;
-    // Injected display feedback is model context, not a new human approval or revocation.
-    if (typeof msg.id === 'string' && msg.id.startsWith(DISPLAY_REPAIR_ID_PREFIX)) continue;
+    // Quoted feedback may itself contain the manual approval or revocation phrase.
+    if (typeof msg.id === 'string' && (msg.id.startsWith(DISPLAY_REPAIR_ID_PREFIX) || msg.id.startsWith(REVISION_ID_PREFIX))) continue;
     const key = messageKey(msg, turn, step, i);
     state.seenMessageKeys.add(key);
 
@@ -290,10 +302,14 @@ function contractLines(draft, version, mode, workspaceRoot, markdown = false) {
 }
 
 function approvalOutcomeFromAnswer(answer) {
-  if (!answer || answer.id !== CONTRACT_QUESTION_ID) return 'rejected';
-  if (typeof answer.custom === 'string' && answer.custom.trim()) return 'rejected';
-  const selected = Array.isArray(answer.selected) ? answer.selected : [];
-  return selected.length === 1 && selected[0] === CONTRACT_APPROVE ? 'allowed-once' : 'rejected';
+  if (answer?.id !== CONTRACT_QUESTION_ID || !Array.isArray(answer.selected)) return { outcome: 'rejected' };
+  const { selected, custom = '' } = answer;
+  if (typeof custom !== 'string' || selected.length > 1) return { outcome: 'rejected' };
+  const feedback = custom.trim();
+  if (selected[0] === CONTRACT_REVISE || (!selected.length && feedback)) {
+    return { outcome: 'revision-requested', feedback };
+  }
+  return { outcome: selected[0] === CONTRACT_APPROVE && !custom ? 'allowed-once' : 'rejected' };
 }
 
 function failureOutcomeFromError(error, signal) {
@@ -305,51 +321,32 @@ function failureOutcomeFromError(error, signal) {
 
 async function requestContractApproval(ctx, exec, version, controller) {
   const signal = exec.signal ? AbortSignal.any([controller.signal, exec.signal]) : controller.signal;
-  if (signal.aborted) return 'cancelled';
+  if (signal.aborted) return { outcome: 'cancelled' };
   try {
-    // 与 CUA 的系统输入确认相同：走 userQuestions 的 approval 意图，不受会话 approval 策略的 never 自动拒绝影响。
+    // Use the ordinary question composer, but never a timed/continued question for authorization.
     const service = ctx.get?.('userQuestions');
-    if (!exec.agent?.id || !service || typeof service.ask !== 'function') return 'unavailable';
-    const question = {
-      en: `Approve industrial development contract v${version} shown above?`,
-      zh: `是否批准上方已输出的工业化开发契约 v${version}？`
-    };
-    // The native fallback requires detail, but the full contract belongs only in the chat.
-    const detail = {
-      en: 'Review the contract in the conversation above.',
-      zh: '请以上方会话中的契约正文为准。'
-    };
+    if (!exec.agent?.id || typeof service?.ask !== 'function') return { outcome: 'unavailable' };
     const result = await service.ask({
       agent: exec.agent,
       signal,
       questions: [{
         id: CONTRACT_QUESTION_ID,
-        question: question.zh,
-        detail: detail.zh,
-        options: [{ label: CONTRACT_APPROVE }, { label: CONTRACT_REJECT }],
-        intent: {
-          kind: 'approval',
-          approve: CONTRACT_APPROVE,
-          reject: CONTRACT_REJECT,
-          subject: { name: '工业化开发模式' },
-          display: {
-            question,
-            detail,
-            approve: {
-              en: 'Allow once',
-              zh: CONTRACT_APPROVE
-            }
-          }
-        }
+        question: `是否批准上方的工业化开发契约 v${version}？`,
+        multiSelect: false,
+        options: [
+          { label: CONTRACT_REJECT, description: '停止执行，不授权写入。' },
+          { label: CONTRACT_REVISE, description: '选此项后再讨论，或直接输入修改意见。' },
+          { label: CONTRACT_APPROVE, description: '仅按本版本约定的范围执行。' }
+        ]
       }]
     });
-    if (signal.aborted) return 'cancelled';
+    if (signal.aborted) return { outcome: 'cancelled' };
     const answers = Array.isArray(result?.answers) ? result.answers : [];
-    if (answers.length !== 1) return 'rejected';
+    if (answers.length !== 1) return { outcome: 'rejected' };
     return approvalOutcomeFromAnswer(answers[0]);
   } catch (error) {
     // 交互失败、界面缺失或用户取消都不授予写权限。
-    return failureOutcomeFromError(error, signal);
+    return { outcome: failureOutcomeFromError(error, signal) };
   }
 }
 
@@ -559,18 +556,28 @@ function contractResponse(draft, version, mode, workspaceRoot, approval) {
 async function runContractApproval(ctx, exec, state, draft, version, mode, workspaceRoot) {
   const controller = new AbortController();
   state.pendingApproval = controller;
-  const outcome = await requestContractApproval(ctx, exec, version, controller);
-  if (state.draft !== draft) return 'superseded';
-  if (state.pendingApproval !== controller || state.mode !== mode) return state.approvalFailure ?? 'cancelled';
+  const { outcome, feedback } = await requestContractApproval(ctx, exec, version, controller);
+  if (state.draft !== draft) return { approval: 'superseded' };
+  if (state.pendingApproval !== controller || state.mode !== mode) return { approval: state.approvalFailure ?? 'cancelled' };
   state.pendingApproval = null;
-  if (outcome === 'allowed-once' && resolveWorkspaceRoot(ctx, exec) === workspaceRoot) {
+  if (resolveWorkspaceRoot(ctx, exec) !== workspaceRoot || exec.signal?.aborted) {
+    state.approvalFailure = 'cancelled';
+    return { approval: 'cancelled' };
+  }
+  if (outcome === 'allowed-once') {
     state.approved = true;
     state.approvedVersion = version;
-    return 'approved';
+    return { approval: 'approved' };
   }
-  const approval = outcome === 'allowed-once' ? 'cancelled' : outcome;
-  state.approvalFailure = approval;
-  return approval;
+  state.approvalFailure = outcome;
+  return { approval: outcome, feedback };
+}
+
+function revisionPrompt(version, feedback) {
+  const prefix = `用户要求修改契约 v${version}，未授权写入。`;
+  return feedback
+    ? `${prefix}请按意见修订并重新提请确认，意见不明确时先追问。修改意见（不是批准）：${JSON.stringify(feedback)}`
+    : `${prefix}请先询问需要修改哪些条款，不要重复提交原契约。`;
 }
 
 function approvalContinuationMessage(version) {
@@ -579,7 +586,7 @@ function approvalContinuationMessage(version) {
     role: 'user',
     content: [{
       type: 'text',
-      text: `工业化开发模式：用户已点击「允许一次」，批准了契约 v${version}。请在已批准的允许路径内继续执行，不要重新提出同一契约。`
+      text: `工业化开发模式：用户已选择「允许一次」，批准了契约 v${version}。请在已批准的允许路径内继续执行，不要重新提出同一契约。`
     }],
     source: { kind: 'user' }
   };
@@ -600,7 +607,7 @@ function displayRepairMessage(contractText, version) {
 function contractTool(ctx, states, sessionModes, store) {
   return {
     name: CONTRACT_TOOL,
-    description: '按当前会话模式提出、查看或请求确认工业化开发契约。propose 只返回草稿文本。建议模式仅针对实际修改项目代码，不请求审批；强制模式先在会话中完整输出契约，之后自动弹出原生确认卡片（也可调用 action="request_approval" 提前请求），只有用户允许当前版本后才能写操作。',
+    description: '按当前会话模式提出、查看或请求确认工业化开发契约。propose 只返回草稿文本。建议模式仅针对实际修改项目代码，不请求审批；强制模式下可识别的纯构建打包、测试和产物交付无需契约。受管控的写操作须先完整输出契约，之后自动显示单选问答（也可调用 action="request_approval" 提前请求），用户允许当前版本后才能执行。',
     parameters: {
       type: 'object',
       properties: {
@@ -659,8 +666,8 @@ function contractTool(ctx, states, sessionModes, store) {
         return {
           ...contractResponse(draft, version, mode, workspaceRoot, approval),
           nextAction: mode === 'enforced'
-            ? 'Copy contractText as-is into a normal visible assistant message, including both fenced blocks: the opening title and final “◆ 结束 ◆”. End the turn to open the confirmation card automatically, or call industrial_contract(action="request_approval") later. Do not write until approved.'
-            : 'Copy the complete contractText as-is into a visible assistant message. No confirmation card is required in this mode.'
+            ? 'Copy contractText as-is into a normal visible assistant message, including both fenced blocks: the opening title and final “◆ 结束 ◆”. End the turn to show the choices automatically, or call industrial_contract(action="request_approval") later. Do not write until approved.'
+            : 'Copy the complete contractText as-is into a visible assistant message. No approval is required in this mode.'
         };
       }
 
@@ -713,13 +720,15 @@ function contractTool(ctx, states, sessionModes, store) {
           };
         }
 
-        const approval = await runContractApproval(ctx, exec, state, draft, version, mode, workspaceRoot);
+        const { approval, feedback } = await runContractApproval(ctx, exec, state, draft, version, mode, workspaceRoot);
         if (state.mode === 'off') return disabledContract();
         if (states.get(key) !== state) {
           return contractResponse(draft, version, mode, workspaceRoot, approval === 'approved' ? 'cancelled' : approval);
         }
         persistState(key, state, store);
-        return contractResponse(draft, version, mode, workspaceRoot, approval);
+        const response = contractResponse(draft, version, mode, workspaceRoot, approval);
+        if (approval === 'revision-requested') response.nextAction = revisionPrompt(version, feedback);
+        return response;
       }
 
       return {
@@ -890,7 +899,7 @@ export function apply(ctx, config = {}) {
         }
         return;
       }
-      const approval = await runContractApproval(
+      const { approval, feedback } = await runContractApproval(
         ctx,
         { agent, signal: payload.signal },
         state,
@@ -901,7 +910,19 @@ export function apply(ctx, config = {}) {
       );
       if (states.get(agent.id) !== state) return;
       persistState(agent.id, state, store);
-      if (approval === 'approved' && state.draft === draft && state.approvedVersion === version && state.mode === 'enforced') {
+      if (state.draft !== draft || state.mode !== 'enforced') return;
+      if (approval === 'revision-requested' && state.approvalFailure === approval) {
+        try {
+          agent.inject({
+            id: `${REVISION_ID_PREFIX}${randomUUID()}`,
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: revisionPrompt(version, feedback) }]
+          });
+        } catch {
+          // Without a continuation channel the draft stays unapproved.
+        }
+      } else if (approval === 'approved' && state.approvedVersion === version) {
         try {
           agent.inject(approvalContinuationMessage(version));
         } catch {

@@ -17,16 +17,18 @@ export const SHELL_MUTATING_TOOLS = new Set([
 
 const IS_WINDOWS = process.platform === 'win32';
 
-const APPROVAL_TEXT = {
+export const APPROVAL_TEXT = Object.freeze({
   approved: '已批准本版本。',
-  'waiting-for-user': '等待用户在原生确认卡片上选择允许或拒绝。',
+  'waiting-for-user': '等待用户在契约选项中确认。',
   'not-requested': '当前模式不要求批准。',
-  rejected: '审批未通过（用户拒绝或关闭了确认卡片），写操作仍被拦截。如需重审，请重新提出契约。',
+  rejected: '用户未同意本版本，写操作仍被拦截。',
+  'revision-requested': '用户要求修改契约，未批准本版本。请先确认修改内容，再提交新版本。',
   cancelled: '审批已取消，写操作仍被拦截。',
-  unavailable: '原生确认卡片或交互界面不可用，写操作仍被拦截。请在已打开且可交互的会话中重新提出契约。',
+  unavailable: '契约问答不可用，写操作仍被拦截。请在可交互的会话中重新提出契约。',
   revoked: '本版本的审批已撤销，写操作仍被拦截。',
-  required: '当前版本尚未批准。请先在会话中输出契约，再由用户点击「允许一次」确认。'
-};
+  superseded: '此版本已被新契约替代，原审批失效。',
+  required: '当前版本尚未批准。请先在会话中输出契约，再由用户选择「允许一次」确认。'
+});
 
 export function textOf(message) {
   if (!message) return '';

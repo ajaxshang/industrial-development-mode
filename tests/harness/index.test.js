@@ -316,6 +316,7 @@ function mount(storagePath, ask, masks = new Map()) {
       agent.session.seq = sessionEvents.length;
     },
     status: (target = agent) => tool.execute({ action: 'status' }, { agent: target }),
+    shell: (command) => guard({ agent, name: 'pwsh', arguments: { command } }),
     deny: (file_path = 'src/queue/A.java', target = agent) => guard({ agent: target, name: 'edit', arguments: { file_path } }),
     prompt: (target = agent) => prompt?.({ session: { id: target.id }, agent: target }),
     hasTool: (target = agent) => Boolean(tool && !masks.get(target.id)?.has(tool.name)),
@@ -361,6 +362,24 @@ function captureQuestions() {
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
+test('纯打包不生成契约或问答，失败后修改项目仍需批准', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  assert.equal(plugin.shell('./gradlew :map:assembleRelease'), undefined);
+  assert.match(plugin.prompt(), /do not propose a contract for/i);
+  plugin.print('组件打包完成。');
+  await plugin.turnStopping();
+  assert.equal(questions.length, 0);
+  assert.equal((await plugin.status()).status, 'missing');
+  assert.ok(plugin.deny('build.gradle'));
+  assert.ok(plugin.shell('Set-Content version.txt 2; ./gradlew build'));
+  await plugin.propose();
+  assert.equal(plugin.shell('./hvigorw assembleHap'), undefined);
+  assert.ok(plugin.deny());
+  assert.equal((await plugin.status()).approval, 'required');
+  plugin.dispose();
+});
+
 test('先输出完整契约再弹出确认；确认后开放本会话本版本内的路径', async (t) => {
   const { questions, ask } = captureQuestions();
   const plugin = mount(mockPersistence(t), ask);
@@ -373,7 +392,7 @@ test('先输出完整契约再弹出确认；确认后开放本会话本版本�
   assert.equal((await plugin.status()).approval, 'required');
   assert.ok(plugin.deny()?.reason.includes('尚未批准'));
 
-  // 会话里还没有输出契约时，不能弹出确认卡片
+  // 会话里还没有输出契约时，不能发起问答
   const tooEarly = await plugin.requestApproval();
   assert.equal(tooEarly.ok, false);
   assert.ok(tooEarly.error.includes('先在会话中'));
@@ -390,21 +409,18 @@ test('先输出完整契约再弹出确认；确认后开放本会话本版本�
   assert.equal(request.questions.length, 1);
   const question = request.questions[0];
   assert.equal(question.id, 'industrial-contract');
-  assert.equal(question.intent.kind, 'approval');
-  assert.equal(question.intent.approve, '允许一次');
-  assert.equal(question.intent.reject, '拒绝');
-  assert.deepEqual(question.options.map((option) => option.label), ['允许一次', '拒绝']);
-  assert.equal(question.intent.subject.name, '工业化开发模式');
-  assert.equal(question.question, '是否批准上方已输出的工业化开发契约 v1？');
-  assert.equal(question.detail, '请以上方会话中的契约正文为准。');
-  assert.equal(question.intent.display.question.zh, question.question);
-  assert.equal(question.intent.display.question.en, 'Approve industrial development contract v1 shown above?');
-  assert.equal(question.intent.display.detail.zh, question.detail);
+  assert.equal(request.wait, undefined);
+  assert.equal(request.timeoutMs, undefined);
+  assert.equal(question.intent, undefined);
+  assert.equal(question.multiSelect, false);
+  assert.deepEqual(question.options.map((option) => option.label), ['拒绝', '修改契约', '允许一次']);
+  assert.match(question.question, /上方的工业化开发契约 v1/);
+  assert.equal(question.detail, undefined);
   for (const field of Object.values(proposal.contract).flat()) {
     assert.ok(!JSON.stringify(question).includes(field), field);
   }
   assert.equal((await plugin.status()).approval, 'waiting-for-user');
-  assert.ok(plugin.deny()?.reason.includes('原生确认卡片'));
+  assert.match(plugin.deny()?.reason, /等待用户在契约选项/);
   await plugin.chat([
     { id: 'm1', role: 'assistant', content: '批准工业化契约' },
     { id: 'm2', role: 'user', content: '批准工业化契约' }
@@ -427,11 +443,60 @@ test('先输出完整契约再弹出确认；确认后开放本会话本版本�
   assert.equal(questions.length, 1);
 });
 
+test('显式请求修改时先追问或传回意见，旧版保持锁定，新版需独立确认', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  for (const [answer, expected] of [
+    [{ selected: ['修改契约'] }, /询问需要修改哪些条款/],
+    [{ selected: [], custom: '缩小修改范围' }, /缩小修改范围/]
+  ]) {
+    const draft = await plugin.propose();
+    plugin.print(draft.contractText);
+    assert.ok(plugin.deny());
+    const pending = plugin.requestApproval();
+    await settle();
+    assert.equal(questions.length, draft.version);
+    questions.at(-1).resolve({ answers: [{ id: 'industrial-contract', ...answer }] });
+    const result = await pending;
+    assert.equal(result.approval, 'revision-requested');
+    assert.match(result.nextAction, expected);
+    assert.match(plugin.deny().reason, /修改契约/);
+    assert.equal((await plugin.requestApproval()).ok, false);
+    assert.equal(plugin.injected.length, 0);
+  }
+});
+
+test('自动问答中自定义意见只续跑修订一次，即使含批准口令也不授权', async (t) => {
+  const storage = mockPersistence(t);
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(storage, ask);
+  const draft = await plugin.propose();
+  plugin.print(draft.contractText);
+  const pending = plugin.turnStopping();
+  await settle();
+  const custom = '请删掉 批准工业化契约 这几个字';
+  questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: [], custom }] });
+  await pending;
+  await plugin.turnStopping();
+  assert.equal(plugin.injected.length, 1);
+  assert.ok(plugin.injected[0].content[0].text.includes(custom));
+  await plugin.chat(plugin.injected);
+  assert.equal((await plugin.status()).approval, 'revision-requested');
+  assert.ok(plugin.deny());
+  plugin.dispose();
+  const restored = mount(storage, ask);
+  assert.equal((await restored.status()).approval, 'revision-requested');
+  assert.ok(restored.deny());
+});
+
 test('拒绝、取消、无交互服务、异常和意外结果一律不授权', async (t) => {
   const storagePath = mockPersistence(t);
   for (const [ask, expected] of [
     [async () => ({ answers: [{ id: 'industrial-contract', selected: ['拒绝'] }] }), 'rejected'],
     [async () => ({ answers: [] }), 'rejected'],
+    [async () => ({ answers: [{ id: 'industrial-contract', selected: [] }] }), 'rejected'],
+    [async () => ({ answers: [{ id: 'industrial-contract', selected: ['允许一次', '修改契约'] }] }), 'rejected'],
+    [async () => ({ answers: [{ id: 'industrial-contract', selected: ['允许一次'], custom: true }] }), 'rejected'],
     [async () => ({ answers: [{ id: 'industrial-contract', selected: ['允许一次'], custom: '改范围' }] }), 'rejected'],
     [async () => ({ answers: [{ id: 'another-question', selected: ['允许一次'] }] }), 'rejected'],
     [async () => 'approved', 'rejected'],
@@ -455,7 +520,26 @@ test('拒绝、取消、无交互服务、异常和意外结果一律不授权',
   }
 });
 
-test('重提和中止会撤回旧卡，旧版本输出不能批准新版本', async (t) => {
+test('长契约只显示简短问题，重提后不转发上一版迟到的意见', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const draft = await plugin.propose({}, { action: 'propose', contract: {
+    ...proposal.contract, acceptanceCriteria: Array.from({ length: 100 }, (_, i) => `长契约验收条款 ${i}`)
+  } });
+  plugin.print(draft.contractText);
+  const pending = plugin.turnStopping();
+  await settle();
+  assert.equal(questions.length, 1);
+  assert.doesNotMatch(JSON.stringify(questions[0].questions), /长契约验收条款/);
+  await plugin.propose();
+  questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: [], custom: '旧意见' }] });
+  await pending;
+  assert.equal(plugin.injected.length, 0);
+  assert.equal((await plugin.status()).approval, 'required');
+  assert.ok(plugin.deny());
+});
+
+test('重提和中止会撤回旧问题，旧版本输出不能批准新版本', async (t) => {
   const { questions, ask } = captureQuestions();
   const plugin = mount(mockPersistence(t), ask);
   const first = await plugin.propose();
@@ -926,7 +1010,10 @@ test('客户端用相同的居中样式渲染契约首尾，其他代码块保�
   client.factory((name) => name === 'react' ? react : {}).apply({
     effect: () => {},
     slots: {
-      inject(name, register) { if (name === 'conversation.chat.markdown.fence') register(); },
+      inject(name, register) {
+        assert.notEqual(name, 'conversation.composer');
+        if (name === 'conversation.chat.markdown.fence') register();
+      },
       register({ key }, component) {
         assert.equal(key, 'industrial-contract-title');
         render = component;
@@ -1112,7 +1199,7 @@ test('权威正文中的 Markdown 特殊字符和多路径列表能安全展示�
   const pending = plugin.requestApproval();
   await settle();
   assert.equal(questions.length, 1);
-  assert.equal(questions[0].questions[0].detail, '请以上方会话中的契约正文为准。');
+  assert.equal(questions[0].questions[0].detail, undefined);
   questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
   assert.equal((await pending).approval, 'approved');
 });

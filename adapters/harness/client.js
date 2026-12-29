@@ -92,65 +92,6 @@ window.__ModuleLoader__.load({
   text-align: center;
 }
 
-.dsh-idm-contract-approval {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 8px calc(var(--dsh-composer-side-clearance, 0px) + 16px) 12px;
-}
-
-.dsh-idm-contract-card {
-  overflow: hidden;
-  width: 100%;
-  max-width: var(--dsh-chat-content-width, 760px);
-  border: 1px solid var(--dsw-alias-state-warn-secondary);
-  border-radius: var(--dsw-radius-xl);
-  background: var(--dsw-specific-input-major);
-  box-shadow: var(--dsw-shadow-lv2);
-}
-
-.dsh-idm-contract-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 16px;
-  background: var(--dsw-alias-state-warn-tertiary);
-  color: var(--dsw-alias-state-warn-primary);
-  font-size: 13px;
-  line-height: 18px;
-}
-
-.dsh-idm-contract-dot {
-  flex: 0 0 auto;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-.dsh-idm-contract-title {
-  padding: 12px 16px 0;
-  color: var(--dsw-alias-label-primary);
-  font-size: 15px;
-  font-weight: 500;
-  line-height: 24px;
-}
-
-.dsh-idm-contract-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  padding: 14px 16px;
-}
-
-.dsh-idm-contract-error {
-  margin-right: auto;
-  color: var(--dsw-alias-state-error-primary);
-  font-size: 12px;
-  line-height: 18px;
-}
 `.trim()
         }
       }
@@ -160,7 +101,7 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const primitives = require('@deepseek-ai/dsh-client-ui-primitives/client');
     const h = React.createElement;
-    const { Menu, Tooltip, Button, IconChevronDownOutlineRegular } = primitives;
+    const { Menu, Tooltip, IconChevronDownOutlineRegular } = primitives;
 
     const LOCALE_NS = 'industrial-development-mode';
     const MODES = ['enforced', 'advisory', 'off'];
@@ -177,26 +118,14 @@ window.__ModuleLoader__.load({
         tooltip: '工业化开发模式：{mode}',
         enforced: '强制',
         advisory: '建议',
-        off: '关闭',
-        contractAria: '工业化开发契约',
-        contractPending: '工业化开发契约 · 等待确认',
-        allowOnce: '允许一次',
-        reject: '拒绝',
-        submitting: '提交中…',
-        submitFailed: '提交失败，请重试。'
+        off: '关闭'
       },
       en: {
         title: 'Industrial development mode',
         tooltip: 'Industrial development mode: {mode}',
         enforced: 'Enforced',
         advisory: 'Advisory',
-        off: 'Off',
-        contractAria: 'Industrial development contract',
-        contractPending: 'Industrial development contract · awaiting confirmation',
-        allowOnce: 'Allow once',
-        reject: 'Reject',
-        submitting: 'Submitting…',
-        submitFailed: 'Submit failed. Please try again.'
+        off: 'Off'
       }
     };
 
@@ -242,86 +171,6 @@ window.__ModuleLoader__.load({
     function ContractHeading({ code, meta, children }) {
       if (meta || (code !== '◆ 工业化开发契约 ◆' && code !== '◆ 结束 ◆')) return children;
       return h('h2', { className: 'dsh-idm-contract-heading', 'aria-label': code.slice(2, -2) }, code);
-    }
-
-    function selectContractApproval(pendingInteraction) {
-      if (!pendingInteraction || pendingInteraction.kind !== 'question') return null;
-      const questions = Array.isArray(pendingInteraction.questions) ? pendingInteraction.questions : [];
-      if (questions.length !== 1) return null;
-      const item = questions[0];
-      if (!item || item.id !== 'industrial-contract' || item.intent?.kind !== 'approval') return null;
-      return { pending: pendingInteraction, item, intent: item.intent };
-    }
-
-    function ContractApproval(props) {
-      const { pending, item, intent } = props.matched;
-      const translate = typeof props.t === 'function'
-        ? props.t
-        : (key) => LOCALE_DICTS.zh[key] ?? key;
-      const resolveDisplay = (text) => {
-        if (typeof props.resolveText === 'function') return props.resolveText(text);
-        return text?.zh ?? text?.en ?? '';
-      };
-      const title = intent.display?.question ? resolveDisplay(intent.display.question) : item.question;
-      const allowLabel = intent.display?.approve ? resolveDisplay(intent.display.approve) : intent.approve;
-      const [busy, setBusy] = React.useState(false);
-      const [failed, setFailed] = React.useState(false);
-
-      React.useEffect(() => {
-        setBusy(false);
-        setFailed(false);
-      }, [pending.key]);
-
-      const answer = React.useCallback((label) => {
-        if (busy) return;
-        const state = pending.snapshot();
-        if (state.closed || state.channel === 'none') return;
-        setBusy(true);
-        setFailed(false);
-        pending.answer({ answers: [{ id: item.id, selected: [label] }] }).catch(() => {
-          setBusy(false);
-          setFailed(true);
-        });
-      }, [busy, item.id, pending]);
-
-      return h(
-        'div',
-        { className: 'dsh-idm-contract-approval' },
-        h(
-          'div',
-          {
-            className: 'dsh-idm-contract-card',
-            role: 'group',
-            'aria-label': translate('contractAria'),
-            'aria-busy': busy,
-            'data-approval-key': pending.key
-          },
-          h(
-            'div',
-            { className: 'dsh-idm-contract-strip' },
-            h('span', { className: 'dsh-idm-contract-dot', 'aria-hidden': true }),
-            translate('contractPending')
-          ),
-          h('div', { className: 'dsh-idm-contract-title' }, title),
-          h(
-            'div',
-            { className: 'dsh-idm-contract-actions' },
-            failed
-              ? h('span', { className: 'dsh-idm-contract-error', role: 'alert' }, translate('submitFailed'))
-              : null,
-            h(
-              Button,
-              { variant: 'outline', disabled: busy, onClick: () => answer(intent.reject) },
-              translate('reject')
-            ),
-            h(
-              Button,
-              { variant: 'primary', disabled: busy, onClick: () => answer(intent.approve) },
-              busy ? translate('submitting') : allowLabel
-            )
-          )
-        )
-      );
     }
 
     function ModeControl(props) {
@@ -463,17 +312,6 @@ window.__ModuleLoader__.load({
           key: 'industrial-contract-title',
           id: 'industrial-development-mode/contract-title'
         }, ContractHeading));
-        ctx.slots.inject('conversation.composer', () => ctx.slots.register({
-          name: 'conversation.composer',
-          priority: -2,
-          locale: LOCALE_NS,
-          select: ({ pendingInteraction }) => selectContractApproval(pendingInteraction),
-          inject: () => ({
-            resolveText: (text) => (typeof ctx.locale.resolveText === 'function'
-              ? ctx.locale.resolveText(text)
-              : (text?.zh ?? text?.en ?? ''))
-          })
-        }, ContractApproval));
       }
     };
   }
