@@ -86,6 +86,12 @@ window.__ModuleLoader__.load({
   padding-inline: 8px;
 }
 
+.dsh-idm-contract-heading {
+  margin: 12px 0;
+  color: var(--dsw-alias-label-primary);
+  text-align: center;
+}
+
 .dsh-idm-contract-approval {
   display: flex;
   flex-direction: column;
@@ -230,6 +236,12 @@ window.__ModuleLoader__.load({
           })
         )
       );
+    }
+
+    // Only the two markers emitted by the Host share the centered heading style.
+    function ContractHeading({ code, meta, children }) {
+      if (meta || (code !== '◆ 工业化开发契约 ◆' && code !== '◆ 结束 ◆')) return children;
+      return h('h2', { className: 'dsh-idm-contract-heading', 'aria-label': code.slice(2, -2) }, code);
     }
 
     function selectContractApproval(pendingInteraction) {
@@ -446,6 +458,11 @@ window.__ModuleLoader__.load({
           order: 0,
           locale: LOCALE_NS
         }, ModeControl));
+        ctx.slots.inject('conversation.chat.markdown.fence', () => ctx.slots.register({
+          name: 'conversation.chat.markdown.fence',
+          key: 'industrial-contract-title',
+          id: 'industrial-development-mode/contract-title'
+        }, ContractHeading));
         ctx.slots.inject('conversation.composer', () => ctx.slots.register({
           name: 'conversation.composer',
           priority: -2,

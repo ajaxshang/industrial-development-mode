@@ -27,7 +27,7 @@ const ENFORCED_PROMPT = [
   'The contract must state the goal, allowedPaths, forbiddenPaths, acceptanceCriteria, assumptions, and risks.',
   'Do not write until the user approves the complete contract.',
   'Calling industrial_contract(action="propose", ...) only creates the draft and returns its contractText; it does not show the confirmation card or wait for approval.',
-  'After propose returns, copy its complete contractText into a normal, visible assistant message under the heading “工业化开发契约”. Preserve all field values, mode and status, including empty fields, and preserve the final three-line end marker exactly, including “║      工业化开发契约 · 结束          ║”. Do not paraphrase it or put it only in reasoning or a tool call.',
+  'After propose returns, copy its complete contractText into a normal, visible assistant message. Preserve both industrial-contract-title blocks exactly, including the opening title and the final “◆ 结束 ◆” block. Preserve all field values, mode and status, including empty fields. Do not paraphrase it, wrap the entire contract in a code block, or put it only in reasoning or a tool call.',
   'Once that contract message is complete, the plugin automatically opens the native confirmation card when you end the turn without another tool call; you may also call industrial_contract(action="request_approval") in a later tool call. Never call propose and request_approval in the same assistant message.',
   'In enforced mode only the user clicking “允许一次” on the current version authorizes writing; request_approval waits for that decision.',
   'If the user explicitly types “批准工业化契约” after the contract is visible, treat it as approval of the current version. Never ask the user to type an approval phrase.',
@@ -366,9 +366,9 @@ async function readSessionEvents(session, fromSeq) {
 }
 
 const CONTRACT_HEADING = '工业化开发契约';
-const CONTRACT_END_TOP = '╔════════════════════════════════════╗';
-const CONTRACT_END_MARKER = '║      工业化开发契约 · 结束          ║';
-const CONTRACT_END_BOTTOM = '╚════════════════════════════════════╝';
+const CONTRACT_TITLE_FENCE = '```industrial-contract-title';
+const CONTRACT_TITLE_BLOCK = [CONTRACT_TITLE_FENCE, `◆ ${CONTRACT_HEADING} ◆`, '```'];
+const CONTRACT_END_BLOCK = [CONTRACT_TITLE_FENCE, '◆ 结束 ◆', '```'];
 const FIELD_LABEL = /^(版本|模式|工作区|目标|允许修改|禁止修改|验收标准|假设|风险|当前审批状态|审批状态|当前状态|状态)(?:\s*[：:]\s*(.*))?$/;
 const EMPTY_FIELD = /^(?:[（(](?:无|未设置)[）)]|无|未设置)$/;
 
@@ -389,8 +389,25 @@ function parseVisibleFields(text) {
   let fields;
   let current;
   let ended = false;
-  let ending = false;
-  for (const raw of rows) {
+  let start = rows.findIndex((row) => row.trim());
+  if (start < 0) return null;
+  // 只允许首尾两个专用块，契约条款必须在围栏外的可见正文中。
+  const matchesBlock = (index, block) => block.every((line, offset) => rows[index + offset] === line);
+  const hasTitleBlock = matchesBlock(start, CONTRACT_TITLE_BLOCK);
+  if (rows[start].trim() === CONTRACT_TITLE_FENCE) {
+    fields = new Map();
+    // 标题文字损坏时仍可根据围栏后的条款请求重显，但不能通过完整性校验。
+    if (rows[start + 2] !== '```') return { fields, invalid: true };
+    start += CONTRACT_TITLE_BLOCK.length;
+  }
+  for (let index = start; index < rows.length; index++) {
+    const raw = rows[index];
+    if (ended && raw.trim()) return { fields, invalid: true, ended };
+    if (fields?.size && !rows[index - 1]?.trim() && matchesBlock(index, CONTRACT_END_BLOCK)) {
+      ended = true;
+      index += CONTRACT_END_BLOCK.length - 1;
+      continue;
+    }
     const opening = raw.trim().match(/^(`{3,}|~{3,})/);
     if (opening) {
       if (fence && opening[1].startsWith(fence)) fence = '';
@@ -401,29 +418,10 @@ function parseVisibleFields(text) {
     if (fence || /^\s*>/.test(raw)) continue;
     const line = stripLineMarkup(raw);
     if (!line) continue;
-    if (ended) return { fields, invalid: true, ended };
-    if (line === CONTRACT_END_TOP) {
-      if (!fields || !fields.size || ending) return { fields, invalid: true, ended: false };
-      ending = true;
-      current = undefined;
-      continue;
-    }
-    if (line === CONTRACT_END_MARKER) {
-      if (!ending) return { fields, invalid: true, ended: false };
-      continue;
-    }
-    if (line === CONTRACT_END_BOTTOM) {
-      if (!ending) return { fields, invalid: true, ended: false };
-      ending = false;
-      ended = true;
-      current = undefined;
-      continue;
-    }
     if (line === CONTRACT_HEADING) {
-      // Models may add a plain heading before the canonical Markdown heading.
-      // Treat repeated headings as harmless only before any contract field.
+      // Recognize a plain legacy heading for repair, not for approval.
       if (!fields) fields = new Map();
-      else if (fields.size) return { fields, invalid: true, ended };
+      else return { fields, invalid: true, ended };
       continue;
     }
     if (!fields) continue;
@@ -437,7 +435,7 @@ function parseVisibleFields(text) {
       fields.get(current).push(line);
     }
   }
-  return fields ? { fields, invalid: ending || !ended, ended } : null;
+  return fields ? { fields, invalid: !hasTitleBlock || !ended, ended } : null;
 }
 
 function normalizeProse(value) {
@@ -518,15 +516,21 @@ async function contractDisplayInSession(session, state, { workspaceRoot, turn } 
     && event.type === 'assistant/message'
     && event.surfaceOp === 'append'
     && surface.has(event.seq));
-  if (!latest) return { complete: false, repairable: false };
+  // 只有回合结束时的自动触发限定回合；显式请求和手动批准可确认上次展示。
+  if (!latest || (turn !== undefined && latest.data?.turn !== turn)) {
+    return { complete: false, repairable: false };
+  }
 
   const display = parseVisibleFields(plainAssistantText(latest));
   if (!display) return { complete: false, repairable: false };
   const { fields, invalid } = display;
   const presentedVersion = displayVersion(fields.get('版本')?.join(' ') ?? '');
+  // 标题预览或普通说明不能消耗当前版本唯一的重显机会。
+  const attempted = (fields.has('版本') && fields.has('模式'))
+    || (fields.has('目标') && (fields.has('允许修改') || fields.has('禁止修改')));
   return {
     complete: !invalid && display.ended && completeDisplay(fields, draft, version, workspaceRoot),
-    repairable: turn !== undefined && latest.data?.turn === turn && (!presentedVersion || presentedVersion === String(version))
+    repairable: turn !== undefined && attempted && (!presentedVersion || presentedVersion === String(version))
   };
 }
 
@@ -540,14 +544,13 @@ function contractResponse(draft, version, mode, workspaceRoot, approval) {
     workspaceRoot: workspaceRoot ?? null,
     contract: draft,
     contractText: [
-      `## ${CONTRACT_HEADING}`,
+      ...CONTRACT_TITLE_BLOCK,
+      '',
       ...lines.map((line) => `- ${line}`),
       '',
       `状态：${APPROVAL_TEXT[approval]}`,
       '',
-      '╔════════════════════════════════════╗',
-      CONTRACT_END_MARKER,
-      '╚════════════════════════════════════╝'
+      ...CONTRACT_END_BLOCK
     ].join('\n'),
     approval
   };
@@ -588,7 +591,7 @@ function displayRepairMessage(contractText, version) {
     role: 'user',
     content: [{
       type: 'text',
-      text: `工业化开发模式的校验反馈（不是用户批准）：刚才没有在助手正文中完整识别到契约 v${version}，未发起确认。请仅在下一条普通助手消息中从下方标题开始原样输出完整契约，然后结束回合。不要重提、不要改写，不要开始写操作。\n\n${contractText}`
+      text: `工业化开发模式的校验反馈（不是用户批准）：刚才没有在助手正文中完整识别到契约 v${version}，未发起确认。请仅在下一条普通助手消息中原样输出下方完整契约，保留开头的标题块与末尾的「◆ 结束 ◆」块（包括两处围栏），然后结束回合。不要重提、不要改写，不要开始写操作。\n\n${contractText}`
     }],
     source: { kind: 'user' }
   };
@@ -656,8 +659,8 @@ function contractTool(ctx, states, sessionModes, store) {
         return {
           ...contractResponse(draft, version, mode, workspaceRoot, approval),
           nextAction: mode === 'enforced'
-            ? 'Copy contractText as-is into a normal visible assistant message, without paraphrasing, starting at “工业化开发契约”. End the turn to open the confirmation card automatically, or call industrial_contract(action="request_approval") later. Do not write until approved.'
-            : 'Visibly print the complete contract in the conversation. No confirmation card is required in this mode.'
+            ? 'Copy contractText as-is into a normal visible assistant message, including both fenced blocks: the opening title and final “◆ 结束 ◆”. End the turn to open the confirmation card automatically, or call industrial_contract(action="request_approval") later. Do not write until approved.'
+            : 'Copy the complete contractText as-is into a visible assistant message. No confirmation card is required in this mode.'
         };
       }
 
@@ -757,16 +760,24 @@ export function apply(ctx, config = {}) {
     mask?.dispose();
   }
 
-  function syncToolMask(agent, mode) {
-    if (!agent?.id) return;
-    if (mode === 'off' && toolMasks.get(agent.id)?.agent === agent) return;
-    clearToolMask(agent.id);
-    if (mode === 'off') {
-      // Helper is inherited from this plugin; only mask it in the selected Agent scope.
-      const dispose = agent.ctx.tools.restrict({ deny: [CONTRACT_TOOL] });
-      toolMasks.set(agent.id, { agent, dispose });
-    }
+  function syncToolMask(sessionId, mode, agent) {
+    // 解除已有的限制只需要会话 ID，不依赖此刻能否查到 Agent。
+    if (mode !== 'off') return clearToolMask(sessionId);
+    const target = agent ?? ctx.get?.('agents')?.get(sessionId);
+    if (!target || toolMasks.get(sessionId)?.agent === target) return;
+    clearToolMask(sessionId);
+    const dispose = target.ctx.tools.restrict({ deny: [CONTRACT_TOOL] });
+    toolMasks.set(sessionId, { agent: target, dispose });
   }
+
+  // restrict 登记在 Agent 作用域；插件单独重载时 Agent 仍可能存活。
+  // Cordis 回收插件的 effect，不会调用普通 apply 返回的清理函数。
+  const releaseSessionResources = ctx.effect(() => () => {
+    const pending = [...states.values()].map((state) => state.pendingApproval);
+    states.clear();
+    pending.forEach((controller) => controller?.abort());
+    for (const sessionId of toolMasks.keys()) clearToolMask(sessionId);
+  }, 'industrial-development-mode: session resources');
 
   if (config.enabled !== false) {
     ctx.inject(['webServer'], (child) => {
@@ -792,7 +803,7 @@ export function apply(ctx, config = {}) {
           if (body.action === 'set' && MODES.has(body.mode) && state.mode !== body.mode) {
             const prevMode = state.mode;
             // Update tool declarations for the live Agent before publishing the new mode.
-            syncToolMask(ctx.get?.('agents')?.get(sessionId), body.mode);
+            syncToolMask(sessionId, body.mode);
             state.mode = body.mode;
             sessionModes.set(sessionId, state.mode);
             if (state.mode === 'off') {
@@ -829,7 +840,7 @@ export function apply(ctx, config = {}) {
     function applyAgentMode(agent) {
       if (!agent?.id) return;
       const { mode } = stateFor(states, agent, sessionModes, store);
-      syncToolMask(agent, mode);
+      syncToolMask(agent.id, mode, agent);
     }
     disposers.push(ctx.on('agent/created', ({ agent }) => applyAgentMode(agent)));
     for (const agent of ctx.get?.('agents')?.list() ?? []) applyAgentMode(agent);
@@ -843,6 +854,8 @@ export function apply(ctx, config = {}) {
     disposers.push(ctx.on('agent/pre-step', async (payload, next) => {
       const key = payload.agent?.id ?? 'unscoped';
       const state = stateFor(states, payload.agent, sessionModes, store);
+      // 切到关闭时若查不到 Agent，在它的下一步补上限制。
+      if (payload.agent?.id && state.mode === 'off') syncToolMask(key, state.mode, payload.agent);
       if (state.mode !== 'off' && await processPreStepMessages(state, payload, resolveWorkspaceRoot(ctx, payload)) && states.get(key) === state) {
         persistState(key, state, store);
       }
@@ -851,7 +864,7 @@ export function apply(ctx, config = {}) {
 
     disposers.push(ctx.on('agent/turn-stopping', async (payload) => {
       const agent = payload?.agent;
-      if (!agent?.id) return;
+      if (!agent?.id || !Number.isInteger(payload.turn)) return;
       const state = stateFor(states, agent, sessionModes, store);
       if (state.mode !== 'enforced' || !state.draft) return;
       const draft = state.draft;
@@ -907,10 +920,7 @@ export function apply(ctx, config = {}) {
   }));
 
   return () => {
-    const pending = [...states.values()].map((state) => state.pendingApproval);
-    states.clear();
-    pending.forEach((controller) => controller?.abort());
-    for (const sessionId of toolMasks.keys()) clearToolMask(sessionId);
+    releaseSessionResources();
     disposers.reverse().forEach((dispose) => dispose?.());
   };
 }

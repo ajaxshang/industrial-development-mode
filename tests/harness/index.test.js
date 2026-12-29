@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { runInNewContext } from 'node:vm';
 import {
   apply,
   boundaryDenial,
@@ -242,12 +243,13 @@ function mockPersistence(t, initial) {
   return storagePath;
 }
 
-function mount(storagePath, ask) {
+function mount(storagePath, ask, masks = new Map()) {
   let tool, guard, api, prompt;
   const handlers = new Map();
   const sessionEvents = [];
   const injected = [];
-  const masks = new Map();
+  const cleanups = new Set();
+  let lookupAvailable = true;
   const liveAgents = new Map([[agent.id, agent], [otherAgent.id, otherAgent]]);
   function attachScope(target) {
     target.ctx = { tools: { restrict({ deny }) {
@@ -266,6 +268,12 @@ function mount(storagePath, ask) {
     injected.push(message);
   };
   const ctx = {
+    effect(fn) {
+      const cleanup = fn();
+      const dispose = () => { if (cleanups.delete(dispose)) cleanup(); };
+      cleanups.add(dispose);
+      return dispose;
+    },
     systemPrompt: { section: ({ text }) => { prompt = text; return () => { prompt = undefined; }; } },
     tools: {
       register: (value) => { tool = value; return () => {}; },
@@ -278,7 +286,10 @@ function mount(storagePath, ask) {
     }),
     get: (name) => {
       if (name === 'workingDirectory') return { get: () => WORKSPACE };
-      if (name === 'agents') return { get: (id) => liveAgents.get(id), list: () => [...liveAgents.values()] };
+      if (name === 'agents') return {
+        get: (id) => lookupAvailable ? liveAgents.get(id) : undefined,
+        list: () => [...liveAgents.values()]
+      };
       // 默认权限预设是 approval: never，旧实现依赖的 approval.request 会直接拒绝。
       if (name === 'approval') return { request: async () => 'rejected' };
       if (name === 'userQuestions' && ask) return { ask };
@@ -308,6 +319,9 @@ function mount(storagePath, ask) {
     deny: (file_path = 'src/queue/A.java', target = agent) => guard({ agent: target, name: 'edit', arguments: { file_path } }),
     prompt: (target = agent) => prompt?.({ session: { id: target.id }, agent: target }),
     hasTool: (target = agent) => Boolean(tool && !masks.get(target.id)?.has(tool.name)),
+    setLookupAvailable(value) { lookupAvailable = value; },
+    // Cordis 卸载时回收已登记的 effect，不主动调用 apply 的返回值。
+    unloadEffects() { for (const cleanup of cleanups) cleanup(); },
     startAgent(target) {
       attachScope(target);
       liveAgents.set(target.id, target);
@@ -321,8 +335,8 @@ function mount(storagePath, ask) {
         read.resolve(sessionEvents);
       };
     },
-    chat: (messages) => handlers.get('agent/pre-step')({ agent, messages }, async () => ({ kind: 'continue' })),
-    turnStopping: (signal = new AbortController().signal) => handlers.get('agent/turn-stopping')({ agent, turn: 1, signal }),
+    chat: (messages, turn = 1) => handlers.get('agent/pre-step')({ agent, messages, turn }, async () => ({ kind: 'continue' })),
+    turnStopping: ({ turn = 1, signal = new AbortController().signal } = {}) => handlers.get('agent/turn-stopping')({ agent, turn, signal }),
     injected,
     disposeAgent(target = agent) {
       liveAgents.delete(target.id);
@@ -604,6 +618,85 @@ test('关闭会撤下会话提示和工具，拒绝旧请求的新提案，并�
   assert.ok(plugin.deny());
 });
 
+test('切回强制或建议时即使活动会话查找失败也能解除本会话的工具隐藏', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const first = await plugin.propose();
+  plugin.print(first.contractText);
+  await plugin.chat([{ id: 'initial', role: 'user', content: '批准工业化契约' }]);
+  assert.equal((await plugin.status()).approvedVersion, first.version);
+  await plugin.setMode('off', otherAgent);
+
+  for (const mode of ['enforced', 'advisory', 'enforced']) {
+    await plugin.setMode('off');
+    assert.equal(plugin.hasTool(), false);
+    plugin.setLookupAvailable(false);
+    assert.equal(await plugin.setMode(mode), mode);
+    assert.equal(plugin.hasTool(), true, mode);
+    assert.equal(plugin.hasTool(otherAgent), false);
+    assert.equal((await plugin.status()).status, 'missing');
+    assert.equal((await plugin.status()).approvedVersion, 0);
+    assert.equal(Boolean(plugin.deny()), mode === 'enforced');
+    const next = await plugin.propose();
+    assert.equal(next.approval, mode === 'enforced' ? 'required' : 'not-requested');
+    assert.equal(Boolean(plugin.deny()), mode === 'enforced');
+    plugin.setLookupAvailable(true);
+  }
+  assert.equal(questions.length, 0);
+});
+
+test('切到关闭时查不到活动会话，在下一步补齐隐藏且不重复注册', async (t) => {
+  const plugin = mount(mockPersistence(t));
+  plugin.setLookupAvailable(false);
+  await plugin.setMode('off');
+  assert.equal((await plugin.propose()).status, 'disabled');
+  await plugin.chat([]);
+  await plugin.chat([]);
+  assert.equal(plugin.hasTool(), false);
+  assert.equal(plugin.hasTool(otherAgent), true);
+  await plugin.setMode('advisory');
+  assert.equal(plugin.hasTool(), true);
+});
+
+test('宿主卸载插件时释放所有存活会话上的隐藏限制，重载后仅保留本次限制', async (t) => {
+  const storagePath = mockPersistence(t);
+  // 会话比插件存活更久，重载时复用同一份会话限制。
+  const masks = new Map();
+  const plugin = mount(storagePath, undefined, masks);
+  await plugin.setMode('off');
+  await plugin.setMode('off', otherAgent);
+  assert.equal(plugin.hasTool(), false);
+  assert.equal(plugin.hasTool(otherAgent), false);
+  plugin.unloadEffects();
+  assert.equal(masks.size, 0);
+
+  const reloaded = mount(storagePath, undefined, masks);
+  assert.equal(reloaded.hasTool(), false);
+  await reloaded.setMode('enforced');
+  assert.equal(reloaded.hasTool(), true);
+  assert.equal(reloaded.hasTool(otherAgent), false);
+  assert.ok(reloaded.deny());
+});
+
+test('宿主卸载插件时撤回待审批卡片，迟到的允许不能给重载后的会话授权', async (t) => {
+  const storagePath = mockPersistence(t);
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(storagePath, ask);
+  const draft = await plugin.propose();
+  plugin.print(draft.contractText);
+  const pending = plugin.requestApproval();
+  await settle();
+  assert.equal(questions.length, 1);
+  plugin.unloadEffects();
+  assert.equal(questions[0].signal.aborted, true);
+  questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
+  assert.notEqual((await pending).approval, 'approved');
+
+  const reloaded = mount(storagePath);
+  assert.equal((await reloaded.status()).approvedVersion, 0);
+  assert.ok(reloaded.deny());
+});
+
 test('已关闭的模式随会话恢复而生效，关闭时正在读取契约不能再弹卡', async (t) => {
   const { questions, ask } = captureQuestions();
   const storagePath = mockPersistence(t, { sessions: { s2: { mode: 'off' }, later: { mode: 'off' } } });
@@ -657,14 +750,41 @@ test('契约输出后回合结束会自动弹卡，批准后同一回合自动�
   assert.equal(plugin.deny(), undefined);
 });
 
+test('自动弹卡和显式审批同时校验同一版本时只创建一张卡片', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+
+  for (const [index, startOrder] of [['auto', 'explicit'], ['explicit', 'auto']].entries()) {
+    const turn = index + 1;
+    const proposed = await plugin.propose();
+    plugin.print(proposed.contractText, { turn });
+    const release = plugin.deferEvents();
+    const previousCount = questions.length;
+    const start = { auto: () => plugin.turnStopping({ turn }), explicit: () => plugin.requestApproval() };
+    const pending = startOrder.map((kind) => start[kind]());
+    release();
+    await settle();
+
+    const opened = questions.slice(previousCount);
+    for (const question of opened) {
+      question.resolve({ answers: [{ id: 'industrial-contract', selected: ['拒绝'] }] });
+    }
+    await Promise.all(pending);
+    assert.equal(opened.length, 1, startOrder.join(' → '));
+    assert.equal((await plugin.status()).approval, 'rejected');
+    assert.equal(plugin.injected.length, 0);
+    assert.ok(plugin.deny());
+  }
+});
+
 test('契约输出后的普通聊天不会复用历史契约再次弹卡', async (t) => {
   const { questions, ask } = captureQuestions();
   const plugin = mount(mockPersistence(t), ask);
   const proposed = await plugin.propose();
 
   plugin.print(proposed.contractText, { turn: 1 });
-  plugin.print('这是后续普通聊天回复。', { turn: 2 });
-  await plugin.turnStopping();
+  plugin.print('这是一条讨论工业化开发契约的普通回复。', { turn: 2 });
+  await plugin.turnStopping({ turn: 2 });
 
   assert.equal(questions.length, 0);
   assert.equal(plugin.injected.length, 0);
@@ -672,12 +792,169 @@ test('契约输出后的普通聊天不会复用历史契约再次弹卡', async
   assert.ok(plugin.deny());
 });
 
-test('契约结束标志控制弹卡，并容忍前置重复标题', async (t) => {
+test('关闭并重开强制后，历史契约即使仍可见也不会弹卡', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const old = await plugin.propose();
+  plugin.print(old.contractText, { turn: 1 });
+
+  await plugin.setMode('off');
+  await plugin.turnStopping({ turn: 1 });
+  assert.equal((await plugin.status()).status, 'disabled');
+  await plugin.setMode('enforced');
+  await plugin.turnStopping({ turn: 2 });
+  assert.equal((await plugin.status()).status, 'missing');
+  assert.equal(questions.length, 0);
+  assert.equal(plugin.injected.length, 0);
+  assert.ok(plugin.deny());
+
+  const next = await plugin.propose();
+  assert.equal(next.version, old.version + 1);
+  await plugin.turnStopping({ turn: 2 });
+  assert.equal(questions.length, 0);
+  assert.equal(plugin.injected.length, 0);
+});
+
+test('新回合没有助手正文时不得使用上一回合契约自动弹卡', async (t) => {
   const { questions, ask } = captureQuestions();
   const plugin = mount(mockPersistence(t), ask);
   const proposed = await plugin.propose();
+  plugin.print(proposed.contractText, { turn: 1 });
 
-  plugin.print(`工业化开发契约\n\n${proposed.contractText}`);
+  const stopping = plugin.turnStopping({ turn: 2 });
+  await settle();
+  for (const question of questions) {
+    question.resolve({ answers: [{ id: 'industrial-contract', selected: ['拒绝'] }] });
+  }
+  await stopping;
+  assert.equal(questions.length, 0);
+  assert.equal(plugin.injected.length, 0);
+  assert.equal((await plugin.status()).approval, 'required');
+  assert.ok(plugin.deny());
+
+  // 新回合主动请求审批仍可使用最后展示的当前版本。
+  const request = plugin.requestApproval({ turn: 2 });
+  await settle();
+  assert.equal(questions.length, 1);
+  questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: ['允许一次'] }] });
+  assert.equal((await request).approval, 'approved');
+  assert.equal(plugin.deny(), undefined);
+});
+
+test('手动批准仍能跨回合确认最近展示的当前版本', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const proposed = await plugin.propose();
+  plugin.print(proposed.contractText, { turn: 3 });
+  await plugin.chat([{ id: 'later', role: 'user', content: '批准工业化契约' }], 4);
+  await plugin.turnStopping({ turn: 4 });
+  assert.equal((await plugin.status()).approvedVersion, proposed.version);
+  assert.equal(plugin.deny(), undefined);
+  assert.equal(questions.length, 0);
+  assert.equal(plugin.injected.length, 0);
+});
+
+test('带契约标题的普通说明和标题预览不消耗真正缺项时的重显机会', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const { contractText } = await plugin.propose();
+  for (const text of [
+    '## 工业化开发契约\n\n这里只解释术语，不展示任何契约条款。',
+    '## 工业化开发契约\n\n目标：解释这个功能。',
+    contractText.split('\n\n')[0]
+  ]) {
+    plugin.print(text);
+    await plugin.turnStopping();
+    assert.equal(questions.length, 0);
+    assert.equal(plugin.injected.length, 0);
+  }
+
+  plugin.print(contractText.replace(/^- 风险：.*\n/m, ''), { turn: 2 });
+  await plugin.turnStopping({ turn: 2 });
+  await plugin.turnStopping({ turn: 2 });
+  assert.equal(plugin.injected.length, 1);
+  assert.ok(plugin.injected[0].content[0].text.endsWith(contractText));
+  assert.equal(questions.length, 0);
+  assert.ok(plugin.deny());
+});
+
+test('改用普通标题的真实契约只触发重显，不能直接弹卡', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const { contractText } = await plugin.propose();
+  const legacy = contractText.replace(/^```industrial-contract-title\n.*\n```/, '## 工业化开发契约');
+  plugin.print(legacy, { turn: 2 });
+  await plugin.turnStopping({ turn: 3 });
+  assert.equal(plugin.injected.length, 0);
+  plugin.print(legacy, { turn: 3 });
+  await plugin.turnStopping({ turn: 3 });
+  assert.equal(plugin.injected.length, 1);
+  assert.equal(questions.length, 0);
+  assert.ok(plugin.deny());
+});
+
+test('旧版本不触发重显，缺版本和标题损坏的真实契约仍可纠正', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const old = await plugin.propose();
+  const current = await plugin.propose();
+  plugin.print(old.contractText);
+  await plugin.turnStopping();
+  assert.equal(plugin.injected.length, 0);
+
+  plugin.print(current.contractText.replace(/^- 版本：.*\n/m, ''));
+  await plugin.turnStopping();
+  assert.equal(plugin.injected.length, 1);
+  assert.ok(plugin.injected[0].content[0].text.endsWith(current.contractText));
+
+  const next = await plugin.propose();
+  plugin.print(next.contractText.replace('◆ 工业化开发契约 ◆', '工业化开发契约'));
+  await plugin.turnStopping();
+  assert.equal(plugin.injected.length, 2);
+  assert.ok(plugin.injected[1].content[0].text.endsWith(next.contractText));
+  assert.equal(questions.length, 0);
+  assert.ok(plugin.deny());
+});
+
+const endBlock = '```industrial-contract-title\n◆ 结束 ◆\n```';
+
+test('客户端用相同的居中样式渲染契约首尾，其他代码块保持原样', () => {
+  let client, render;
+  const source = fs.readFileSync(new URL('../../adapters/harness/client.js', import.meta.url), 'utf8');
+  runInNewContext(source, { window: { __ModuleLoader__: { load(value) { client = value; } } } });
+  const react = { createElement: (type, props, text) => ({ type, props, text }) };
+  client.factory((name) => name === 'react' ? react : {}).apply({
+    effect: () => {},
+    slots: {
+      inject(name, register) { if (name === 'conversation.chat.markdown.fence') register(); },
+      register({ key }, component) {
+        assert.equal(key, 'industrial-contract-title');
+        render = component;
+      }
+    }
+  });
+  const css = client.meta().stylesheets['client.css'].text();
+  assert.match(css, /\.dsh-idm-contract-heading\s*\{[^}]*text-align:\s*center/);
+  for (const label of ['工业化开发契约', '结束']) {
+    const code = `◆ ${label} ◆`;
+    const node = render({ code });
+    assert.equal(node.type, 'h2');
+    assert.equal(node.props.className, 'dsh-idm-contract-heading');
+    assert.equal(node.props['aria-label'], label);
+    assert.equal(node.text, code);
+  }
+  assert.equal(render({ code: '◆ 其他 ◆', children: '原文' }), '原文');
+  assert.equal(render({ code: '◆ 结束 ◆', meta: 'extra', children: '原文' }), '原文');
+});
+
+test('使用居中标题块和结束块的完整契约可弹卡', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const proposed = await plugin.propose();
+  assert.match(proposed.contractText, /^```industrial-contract-title\n◆ 工业化开发契约 ◆\n```\n\n/);
+  assert.ok(proposed.contractText.endsWith(`\n\n${endBlock}`));
+
+  plugin.print(proposed.contractText);
   const stopping = plugin.turnStopping();
   await settle();
   assert.equal(questions.length, 1);
@@ -686,23 +963,53 @@ test('契约结束标志控制弹卡，并容忍前置重复标题', async (t) =
   assert.equal((await plugin.status()).approvedVersion, 1);
 });
 
-test('缺少或破坏契约结束标志时不弹卡', async (t) => {
+test('旧版单行结尾只要求重显，补齐居中结束块后才弹卡', async (t) => {
   const { questions, ask } = captureQuestions();
   const plugin = mount(mockPersistence(t), ask);
-  const proposed = await plugin.propose();
-  const marker = [
-    '╔════════════════════════════════════╗',
-    '║      工业化开发契约 · 结束          ║',
-    '╚════════════════════════════════════╝'
-  ].join('\n');
-
-  plugin.print(proposed.contractText.replace(`\n${marker}`, ''));
+  const { contractText } = await plugin.propose();
+  plugin.print(contractText.replace(endBlock, '结束'));
   await plugin.turnStopping();
   assert.equal(questions.length, 0);
+  assert.equal(plugin.injected.length, 1);
+  assert.ok(plugin.injected[0].content[0].text.endsWith(contractText));
+  assert.ok(plugin.deny());
 
-  plugin.print(`${proposed.contractText}\n额外报告`);
-  await plugin.turnStopping();
-  assert.equal(questions.length, 0);
+  plugin.print(contractText);
+  const stopping = plugin.turnStopping();
+  await settle();
+  assert.equal(questions.length, 1);
+  questions[0].resolve({ answers: [{ id: 'industrial-contract', selected: ['拒绝'] }] });
+  await stopping;
+  assert.ok(plugin.deny());
+});
+
+test('标题或结束块损坏、重复或追加内容时不弹卡', async (t) => {
+  const { questions, ask } = captureQuestions();
+  const plugin = mount(mockPersistence(t), ask);
+  const { contractText } = await plugin.propose();
+
+  for (const text of [
+    `工业化开发契约\n\n${contractText}`,
+    contractText.replace(/^```industrial-contract-title\n.*\n```/, '## 工业化开发契约'),
+    contractText.replace('◆ 工业化开发契约 ◆', '◆ 工业化开发契约'),
+    contractText.replace('\n```\n', '\n'),
+    contractText.replace(endBlock, ''),
+    contractText.replace(endBlock, '◆ 结束 ◆'),
+    contractText.replace('◆ 结束 ◆', '◆ 结束'),
+    contractText.replace('◆ 结束 ◆', '◆ 工业化开发契约 ◆'),
+    contractText.replace(/\n```$/, ''),
+    contractText.replace(`\n\n${endBlock}`, `\n${endBlock}`),
+    contractText.replace(endBlock, `> ${endBlock}`),
+    contractText.replace(endBlock, `    ${endBlock}`),
+    `${contractText}\n\n${endBlock}`,
+    `${contractText}\n额外报告`,
+    `${contractText}\n\n> 额外引用`,
+    `${contractText}\n\n\`\`\`\n额外代码\n\`\`\``
+  ]) {
+    plugin.print(text);
+    await plugin.turnStopping();
+    assert.equal(questions.length, 0, text);
+  }
   assert.ok(plugin.deny());
 });
 
@@ -736,7 +1043,10 @@ test('契约输出校验容忍 Markdown 修饰和轻微标点差异', async (t) 
     }
   });
   plugin.print([
-    '## **工业化开发契约**',
+    '```industrial-contract-title',
+    '◆ 工业化开发契约 ◆',
+    '```',
+    '',
     '- **版本：** `1`',
     '- **模式**：强制',
     `- **工作区**：\`${WORKSPACE}\``,
@@ -750,9 +1060,7 @@ test('契约输出校验容忍 Markdown 修饰和轻微标点差异', async (t) 
     '- 假设：**不提交 Git**',
     '- 风险：仅为测试',
     '',
-    '╔════════════════════════════════════╗',
-    '║      工业化开发契约 · 结束          ║',
-    '╚════════════════════════════════════╝'
+    endBlock
   ].join('\n'));
   const pending = plugin.requestApproval();
   await settle();

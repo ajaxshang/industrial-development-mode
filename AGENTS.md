@@ -1,3 +1,5 @@
 # Industrial development mode
 
-For repository changes, use the `industrial-development-mode` Codex skill when available. Inspect first, propose a complete contract, obtain explicit user approval, record the approved contract under `.codex/industrial-development-contract.json`, then modify only allowed paths and run the acceptance checks.
+For repository changes, follow the industrial development mode configured for the current session. In enforced mode, follow its contract and approval workflow. In advisory mode, follow its recommendations without turning them into an approval requirement.
+
+When the mode is off or unavailable, this repository does not require a contract, contract approval, or a contract record. Do not recreate that workflow manually.
